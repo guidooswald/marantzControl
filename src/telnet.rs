@@ -1,0 +1,644 @@
+use std::collections::VecDeque;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::protocol::{
+    InputCodeMap, InputSource, PowerState, ReceiverState, format_volume_command,
+    initial_query_commands,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogDirection {
+    Tx,
+    Rx,
+    Sys,
+}
+
+#[derive(Debug, Clone)]
+pub struct LogEntry {
+    pub timestamp: String,
+    pub direction: LogDirection,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum ClientAction {
+    Connect {
+        host: String,
+        port: u16,
+        auto_reconnect: bool,
+    },
+    Disconnect,
+    StartDemo,
+    SendCommand(String),
+    SetVolumeCoalesced(u8),
+    QueryAll,
+    UpdateConfig {
+        auto_reconnect: bool,
+        input_map: InputCodeMap,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum TelnetEvent {
+    Connected(String),
+    Disconnected(Option<String>),
+    DemoMode(bool),
+    StateUpdated(Box<ReceiverState>),
+    Log(LogEntry),
+}
+
+pub struct TelnetHandle {
+    tx: Sender<ClientAction>,
+    rx: Receiver<TelnetEvent>,
+}
+
+impl TelnetHandle {
+    pub fn spawn(egui_ctx: eframe::egui::Context, initial_map: InputCodeMap) -> Self {
+        let (action_tx, action_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+
+        thread::spawn(move || {
+            worker_loop(action_rx, event_tx, egui_ctx, initial_map);
+        });
+
+        Self {
+            tx: action_tx,
+            rx: event_rx,
+        }
+    }
+
+    pub fn send(&self, action: ClientAction) {
+        let _ = self.tx.send(action);
+    }
+
+    pub fn poll_events(&self) -> Vec<TelnetEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+}
+
+struct WorkerConn {
+    stream: TcpStream,
+    rx_buf: Vec<u8>,
+}
+
+struct DemoSim {
+    cursor_idx: usize,
+}
+
+impl DemoSim {
+    fn new() -> Self {
+        Self { cursor_idx: 1 }
+    }
+
+    fn init_state(state: &mut ReceiverState) {
+        state.power = PowerState::On;
+        state.volume = 28.0;
+        state.max_volume = 60.0;
+        state.muted = false;
+        state.input = Some(InputSource::InternetRadio);
+        state.source_direct = false;
+        state.dbb = true;
+        state.bass_db = 2;
+        state.treble_db = 1;
+        state.balance = 0;
+        state.dimmer = Some(crate::protocol::DimmerMode::Bright);
+        state.illumination = Some(crate::protocol::IlluminationColor::White);
+        state.sleep_minutes = None;
+        Self::populate_nse(state, 1);
+    }
+
+    fn populate_nse(state: &mut ReceiverState, cursor: usize) {
+        let src_name = state
+            .input
+            .as_ref()
+            .map(|s| s.label().to_string())
+            .unwrap_or_else(|| "Internet Radio".to_string());
+
+        let items: [&str; 8] = match state.input {
+            Some(InputSource::MusicServer) => [
+                "Synology NAS · FLAC 24/96",
+                "Albums / Bill Evans - Waltz for Debby",
+                "Albums / Miles Davis - Kind of Blue",
+                "Albums / Nils Frahm - Spaces",
+                "Now Playing: Blue in Green",
+                "FLAC 96kHz / 24bit · 03:18",
+                "Folder: Jazz Classics",
+                "Folder: Hi-Res Masters",
+            ],
+            Some(InputSource::Favorites) => [
+                "01 · BBC Radio 6 Music",
+                "02 · FIP Paris",
+                "03 · Radio Paradise FLAC",
+                "04 · SomaFM Groove Salad",
+                "05 · France Musique Classique",
+                "06 · Jazz24 Seattle",
+                "07 · KEXP 90.3 FM",
+                "08 · ByteFM Hamburg",
+            ],
+            Some(InputSource::OpticalIn) => [
+                "Toslink Optical Digital Input",
+                "PCM 48.0 kHz Stereo Lock",
+                "TV / Transport Signal Active",
+                "",
+                "",
+                "",
+                "",
+                "",
+            ],
+            Some(InputSource::AnalogIn) => [
+                "Rear Stereo RCA Line Input",
+                "Analog Gain: Nominal 0 dB",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+            ],
+            _ => [
+                "Now Playing: Radio Paradise",
+                "Khruangbin & Leon Bridges - Texas Moon",
+                "320 kbps AAC · 02:44",
+                "04 · BBC Radio 6 Music",
+                "05 · FIP Paris",
+                "06 · SomaFM Groove Salad",
+                "07 · Radio Swiss Jazz",
+                "08 · KEXP 90.3",
+            ],
+        };
+
+        let mut frames: Vec<Vec<u8>> = Vec::with_capacity(9);
+        frames.push(format!("NSE0{src_name}").into_bytes());
+        for (i, text) in items.iter().enumerate() {
+            let line_idx = i + 1;
+            let mut flag = if text.starts_with("Folder:") { 0x01u8 } else if !text.is_empty() { 0x02u8 } else { 0x00u8 };
+            if line_idx == cursor && !text.is_empty() {
+                flag |= 0x10;
+            }
+            let mut f = format!("NSE{line_idx}").into_bytes();
+            f.push(flag);
+            f.extend_from_slice(text.as_bytes());
+            frames.push(f);
+        }
+        for frame in frames {
+            state.apply_raw_frame(&frame);
+        }
+    }
+
+    fn handle_command(&mut self, cmd: &str, state: &mut ReceiverState) -> Vec<Vec<u8>> {
+        let mut responses: Vec<Vec<u8>> = Vec::new();
+        let c = cmd.trim();
+
+        match c {
+            "PWON" => responses.push(b"PWON".to_vec()),
+            "PWSTANDBY" => responses.push(b"PWSTANDBY".to_vec()),
+            "PW?" => responses.push(
+                match state.power {
+                    PowerState::On => b"PWON".to_vec(),
+                    _ => b"PWSTANDBY".to_vec(),
+                },
+            ),
+            "MVUP" => {
+                let next = ((state.volume.round() as u8).saturating_add(1)).min(state.max_volume as u8);
+                responses.push(format!("MV{next:02}").into_bytes());
+            }
+            "MVDOWN" => {
+                let next = (state.volume.round() as u8).saturating_sub(1);
+                responses.push(format!("MV{next:02}").into_bytes());
+            }
+            "MV?" => {
+                responses.push(format!("MV{:02}", state.volume.round() as u8).into_bytes());
+                responses.push(format!("MVMAX {:02}", state.max_volume as u8).into_bytes());
+            }
+            "MUON" => responses.push(b"MUON".to_vec()),
+            "MUOFF" => responses.push(b"MUOFF".to_vec()),
+            "MU?" => responses.push(if state.muted { b"MUON".to_vec() } else { b"MUOFF".to_vec() }),
+            "SI?" => {
+                if let Some(src) = &state.input {
+                    responses.push(src.to_wire_command(&state.input_map).into_bytes());
+                }
+            }
+            "PSSDI ON" => responses.push(b"PSSDI ON".to_vec()),
+            "PSSDI OFF" => responses.push(b"PSSDI OFF".to_vec()),
+            "PSSDI ?" => responses.push(if state.source_direct { b"PSSDI ON".to_vec() } else { b"PSSDI OFF".to_vec() }),
+            "PSSDB ON" => responses.push(b"PSSDB ON".to_vec()),
+            "PSSDB OFF" => responses.push(b"PSSDB OFF".to_vec()),
+            "PSSDB ?" => responses.push(if state.dbb { b"PSSDB ON".to_vec() } else { b"PSSDB OFF".to_vec() }),
+            "DIM SEL" => {
+                let next = match state.dimmer {
+                    Some(crate::protocol::DimmerMode::Bright) => "DIM DIM",
+                    Some(crate::protocol::DimmerMode::Dim) => "DIM DAR",
+                    Some(crate::protocol::DimmerMode::Dark) => "DIM OFF",
+                    _ => "DIM BRI",
+                };
+                responses.push(next.as_bytes().to_vec());
+            }
+            "TOON" => responses.push(b"TOON".to_vec()),
+            "TOOFF" => responses.push(b"TOOFF".to_vec()),
+            "TEON" => responses.push(b"TEON".to_vec()),
+            "TEOFF" => responses.push(b"TEOFF".to_vec()),
+            "NS90" => {
+                self.cursor_idx = if self.cursor_idx <= 1 { 8 } else { self.cursor_idx - 1 };
+                Self::populate_nse(state, self.cursor_idx);
+            }
+            "NS91" => {
+                self.cursor_idx = if self.cursor_idx >= 8 { 1 } else { self.cursor_idx + 1 };
+                Self::populate_nse(state, self.cursor_idx);
+            }
+            "NS9H" | "NS9I" | "NS9J" | "NS9K" | "NS9M" => {
+                responses.push(c.as_bytes().to_vec());
+            }
+            "NSE" => {
+                Self::populate_nse(state, self.cursor_idx);
+            }
+            _ if c.starts_with("MV") && c[2..].chars().all(|ch| ch.is_ascii_digit()) => {
+                responses.push(c.as_bytes().to_vec());
+            }
+            _ if c.starts_with("SI") => {
+                responses.push(c.as_bytes().to_vec());
+                state.apply_raw_frame(c.as_bytes());
+                self.cursor_idx = 1;
+                Self::populate_nse(state, self.cursor_idx);
+            }
+            _ if c.starts_with("PSBAS ")
+                || c.starts_with("PSTRE ")
+                || c.starts_with("PSBAL ")
+                || c.starts_with("PSSP ")
+                || c.starts_with("DIM ")
+                || c.starts_with("IL ")
+                || c.starts_with("SLP")
+                || c.starts_with("TSONCE ")
+                || c.starts_with("TSEVERY ") =>
+            {
+                if !c.ends_with('?') {
+                    responses.push(c.as_bytes().to_vec());
+                }
+            }
+            _ if c.starts_with("FV ") => {
+                let slot = c[3..].trim();
+                responses.push(b"SIFAVORITES".to_vec());
+                responses.push(format!("NSE0Favorites · Preset {slot}").into_bytes());
+            }
+            _ => {}
+        }
+
+        for r in &responses {
+            state.apply_raw_frame(r);
+        }
+        responses
+    }
+}
+
+fn worker_loop(
+    action_rx: Receiver<ClientAction>,
+    event_tx: Sender<TelnetEvent>,
+    egui_ctx: eframe::egui::Context,
+    initial_map: InputCodeMap,
+) {
+    let mut state = ReceiverState::default();
+    state.input_map = initial_map;
+
+    let mut conn: Option<WorkerConn> = None;
+    let mut demo: Option<DemoSim> = None;
+    let mut desired_target: Option<(String, u16)> = None;
+    let mut auto_reconnect = true;
+    let mut reconnect_backoff_secs = 2u64;
+    let mut next_reconnect_at: Option<Instant> = None;
+
+    let mut tx_queue: VecDeque<String> = VecDeque::new();
+    let mut last_tx_at = Instant::now() - Duration::from_millis(100);
+    let mut read_tmp = [0u8; 2048];
+
+    loop {
+        // 1. Drain pending UI actions
+        while let Ok(action) = action_rx.try_recv() {
+            match action {
+                ClientAction::Connect {
+                    host,
+                    port,
+                    auto_reconnect: ar,
+                } => {
+                    auto_reconnect = ar;
+                    demo = None;
+                    let _ = event_tx.send(TelnetEvent::DemoMode(false));
+                    conn = None;
+                    tx_queue.clear();
+                    desired_target = Some((host.clone(), port));
+                    next_reconnect_at = None;
+                    reconnect_backoff_secs = 2;
+
+                    emit_log(&event_tx, &egui_ctx, LogDirection::Sys, format!("Connecting to {host}:{port}..."));
+                    match connect_tcp(&host, port) {
+                        Ok(stream) => {
+                            conn = Some(WorkerConn {
+                                stream,
+                                rx_buf: Vec::with_capacity(1024),
+                            });
+                            let _ = event_tx.send(TelnetEvent::Connected(format!("{host}:{port}")));
+                            emit_log(&event_tx, &egui_ctx, LogDirection::Sys, "TCP link established. Querying receiver state...");
+                            for cmd in initial_query_commands() {
+                                tx_queue.push_back(cmd);
+                            }
+                        }
+                        Err(e) => {
+                            let _ = event_tx.send(TelnetEvent::Disconnected(Some(e.clone())));
+                            emit_log(&event_tx, &egui_ctx, LogDirection::Sys, format!("Connection failed: {e}"));
+                            if auto_reconnect {
+                                next_reconnect_at = Some(Instant::now() + Duration::from_secs(reconnect_backoff_secs));
+                            }
+                        }
+                    }
+                }
+                ClientAction::Disconnect => {
+                    desired_target = None;
+                    next_reconnect_at = None;
+                    tx_queue.clear();
+                    conn = None;
+                    if demo.take().is_some() {
+                        let _ = event_tx.send(TelnetEvent::DemoMode(false));
+                    }
+                    let _ = event_tx.send(TelnetEvent::Disconnected(None));
+                    emit_log(&event_tx, &egui_ctx, LogDirection::Sys, "Disconnected.");
+                }
+                ClientAction::StartDemo => {
+                    desired_target = None;
+                    next_reconnect_at = None;
+                    conn = None;
+                    tx_queue.clear();
+                    let sim = DemoSim::new();
+                    DemoSim::init_state(&mut state);
+                    demo = Some(sim);
+                    let _ = event_tx.send(TelnetEvent::DemoMode(true));
+                    let _ = event_tx.send(TelnetEvent::Connected("DEMO M-CR510".to_string()));
+                    let _ = event_tx.send(TelnetEvent::StateUpdated(Box::new(state.clone())));
+                    emit_log(&event_tx, &egui_ctx, LogDirection::Sys, "Demo simulator active (no hardware required).");
+                }
+                ClientAction::SendCommand(cmd) => {
+                    let clean = cmd.trim().to_string();
+                    if !clean.is_empty() {
+                        tx_queue.push_back(clean);
+                    }
+                }
+                ClientAction::SetVolumeCoalesced(vol) => {
+                    let cmd = format_volume_command(vol);
+                    // Replace any queued direct MVxx command so fast drags stay responsive
+                    tx_queue.retain(|q| {
+                        !(q.starts_with("MV")
+                            && q.len() >= 4
+                            && q[2..].chars().all(|c| c.is_ascii_digit()))
+                    });
+                    tx_queue.push_back(cmd);
+                }
+                ClientAction::QueryAll => {
+                    for cmd in initial_query_commands() {
+                        tx_queue.push_back(cmd);
+                    }
+                }
+                ClientAction::UpdateConfig {
+                    auto_reconnect: ar,
+                    input_map,
+                } => {
+                    auto_reconnect = ar;
+                    state.input_map = input_map;
+                }
+            }
+        }
+
+        // 2. Auto-reconnect if needed
+        if conn.is_none()
+            && demo.is_none()
+            && auto_reconnect
+            && let (Some((host, port)), Some(when)) = (&desired_target, next_reconnect_at)
+            && Instant::now() >= when
+        {
+            emit_log(&event_tx, &egui_ctx, LogDirection::Sys, format!("Reconnecting to {host}:{port}..."));
+            match connect_tcp(host, *port) {
+                Ok(stream) => {
+                    conn = Some(WorkerConn {
+                        stream,
+                        rx_buf: Vec::with_capacity(1024),
+                    });
+                    reconnect_backoff_secs = 2;
+                    next_reconnect_at = None;
+                    let _ = event_tx.send(TelnetEvent::Connected(format!("{host}:{port}")));
+                    emit_log(&event_tx, &egui_ctx, LogDirection::Sys, "Reconnected.");
+                    for cmd in initial_query_commands() {
+                        tx_queue.push_back(cmd);
+                    }
+                }
+                Err(e) => {
+                    reconnect_backoff_secs = (reconnect_backoff_secs * 2).min(5);
+                    next_reconnect_at = Some(Instant::now() + Duration::from_secs(reconnect_backoff_secs));
+                    emit_log(&event_tx, &egui_ctx, LogDirection::Sys, format!("Reconnect failed: {e}"));
+                }
+            }
+        }
+
+        // 3. Process Demo simulator queue
+        if let Some(sim) = demo.as_mut() {
+            let mut changed = false;
+            while let Some(cmd) = tx_queue.pop_front() {
+                emit_log(&event_tx, &egui_ctx, LogDirection::Tx, cmd.clone());
+                let replies = sim.handle_command(&cmd, &mut state);
+                for r in replies {
+                    let display = String::from_utf8_lossy(&r).to_string();
+                    emit_log(&event_tx, &egui_ctx, LogDirection::Rx, display);
+                }
+                changed = true;
+            }
+            if changed {
+                let _ = event_tx.send(TelnetEvent::StateUpdated(Box::new(state.clone())));
+                egui_ctx.request_repaint();
+            }
+        }
+
+        // 4. Send queued TX command respecting >= 60ms spacing
+        if let Some(c) = conn.as_mut()
+            && last_tx_at.elapsed() >= Duration::from_millis(60)
+            && let Some(cmd) = tx_queue.pop_front()
+        {
+            let wire = format!("{cmd}\r");
+            match c.stream.write_all(wire.as_bytes()) {
+                Ok(()) => {
+                    let _ = c.stream.flush();
+                    last_tx_at = Instant::now();
+                    emit_log(&event_tx, &egui_ctx, LogDirection::Tx, cmd);
+                }
+                Err(e) => {
+                    emit_log(&event_tx, &egui_ctx, LogDirection::Sys, format!("Write error: {e}"));
+                    conn = None;
+                    let _ = event_tx.send(TelnetEvent::Disconnected(Some(e.to_string())));
+                    if auto_reconnect && desired_target.is_some() {
+                        next_reconnect_at = Some(Instant::now() + Duration::from_secs(reconnect_backoff_secs));
+                    }
+                }
+            }
+        }
+
+        // 5. Read incoming CR-delimited frames from TCP socket
+        if let Some(c) = conn.as_mut() {
+            match c.stream.read(&mut read_tmp) {
+                Ok(0) => {
+                    emit_log(&event_tx, &egui_ctx, LogDirection::Sys, "Receiver closed Telnet connection.");
+                    conn = None;
+                    let _ = event_tx.send(TelnetEvent::Disconnected(Some("Remote closed connection".to_string())));
+                    if auto_reconnect && desired_target.is_some() {
+                        next_reconnect_at = Some(Instant::now() + Duration::from_secs(reconnect_backoff_secs));
+                    }
+                }
+                Ok(n) => {
+                    c.rx_buf.extend_from_slice(&read_tmp[..n]);
+                    let mut state_changed = false;
+                    while let Some(pos) = c.rx_buf.iter().position(|&b| b == b'\r') {
+                        let frame: Vec<u8> = c.rx_buf.drain(..=pos).collect();
+                        let trimmed_len = frame.len().saturating_sub(1);
+                        let payload = &frame[..trimmed_len];
+                        if !payload.is_empty() {
+                            state.apply_raw_frame(payload);
+                            let printable = format_rx_for_log(payload);
+                            if !printable.is_empty() {
+                                emit_log(&event_tx, &egui_ctx, LogDirection::Rx, printable);
+                            }
+                            state_changed = true;
+                        }
+                    }
+                    if state_changed {
+                        let _ = event_tx.send(TelnetEvent::StateUpdated(Box::new(state.clone())));
+                        egui_ctx.request_repaint();
+                    }
+                }
+                Err(ref e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {}
+                Err(e) => {
+                    emit_log(&event_tx, &egui_ctx, LogDirection::Sys, format!("Read error: {e}"));
+                    conn = None;
+                    let _ = event_tx.send(TelnetEvent::Disconnected(Some(e.to_string())));
+                    if auto_reconnect && desired_target.is_some() {
+                        next_reconnect_at = Some(Instant::now() + Duration::from_secs(reconnect_backoff_secs));
+                    }
+                }
+            }
+        } else {
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+
+fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, String> {
+    let target = format!("{}:{port}", host.trim());
+    let addrs: Vec<SocketAddr> = target
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS/address error: {e}"))?
+        .collect();
+    let addr = addrs
+        .first()
+        .copied()
+        .ok_or_else(|| "No IP address resolved".to_string())?;
+    let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(4))
+        .map_err(|e| format!("{e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(35)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+fn format_rx_for_log(payload: &[u8]) -> String {
+    let mut start = 0;
+    while start < payload.len() && payload[start] == b'\n' {
+        start += 1;
+    }
+    let slice = &payload[start..];
+    if slice.len() >= 5 && &slice[0..3] == b"NSE" && slice[3].is_ascii_digit() {
+        let prefix = String::from_utf8_lossy(&slice[0..4]);
+        let flag = slice[4];
+        let text_slice = &slice[5..];
+        let clean_len = text_slice
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(text_slice.len());
+        let text = String::from_utf8_lossy(&text_slice[..clean_len]).trim_end().to_string();
+        return format!("{prefix} [0x{flag:02X}] {text}");
+    }
+    String::from_utf8_lossy(slice).trim().to_string()
+}
+
+fn emit_log(
+    tx: &Sender<TelnetEvent>,
+    ctx: &eframe::egui::Context,
+    direction: LogDirection,
+    text: impl Into<String>,
+) {
+    let entry = LogEntry {
+        timestamp: current_hms(),
+        direction,
+        text: text.into(),
+    };
+    let _ = tx.send(TelnetEvent::Log(entry));
+    ctx.request_repaint();
+}
+
+fn current_hms() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let h = (secs / 3600) % 24;
+    let m = (secs / 60) % 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn tcp_cr_framing_round_trip() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 256];
+            let n = sock.read(&mut buf).expect("read cmd");
+            let got = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert_eq!(got, "PW?\r");
+            sock.write_all(b"PWON\rMV31\rSIIRADIO\r").expect("write replies");
+            sock.flush().unwrap();
+        });
+
+        let mut client = connect_tcp("127.0.0.1", addr.port()).expect("connect");
+        client.write_all(b"PW?\r").unwrap();
+        client.flush().unwrap();
+
+        let mut rx_buf = Vec::new();
+        let mut tmp = [0u8; 64];
+        let mut state = ReceiverState::default();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && state.input.is_none() {
+            if let Ok(n) = client.read(&mut tmp) {
+                if n == 0 {
+                    break;
+                }
+                rx_buf.extend_from_slice(&tmp[..n]);
+                while let Some(pos) = rx_buf.iter().position(|&b| b == b'\r') {
+                    let frame: Vec<u8> = rx_buf.drain(..=pos).collect();
+                    state.apply_raw_frame(&frame[..frame.len() - 1]);
+                }
+            }
+        }
+
+        server.join().unwrap();
+        assert_eq!(state.power, PowerState::On);
+        assert_eq!(state.volume, 31.0);
+        assert_eq!(state.input, Some(InputSource::InternetRadio));
+    }
+}

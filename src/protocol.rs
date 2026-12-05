@@ -1,0 +1,1050 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PowerState {
+    #[default]
+    Unknown,
+    On,
+    Standby,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum InputSource {
+    InternetRadio,
+    MusicServer,
+    Spotify,
+    AirPlay,
+    UsbFront,
+    UsbRear,
+    OpticalIn,
+    AnalogIn,
+    Favorites,
+    Other(String),
+}
+
+impl InputSource {
+    pub fn all_standard() -> &'static [InputSource] {
+        &[
+            InputSource::InternetRadio,
+            InputSource::MusicServer,
+            InputSource::Spotify,
+            InputSource::AirPlay,
+            InputSource::UsbFront,
+            InputSource::UsbRear,
+            InputSource::OpticalIn,
+            InputSource::AnalogIn,
+            InputSource::Favorites,
+        ]
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            InputSource::InternetRadio => "Internet Radio",
+            InputSource::MusicServer => "Music Server",
+            InputSource::Spotify => "Spotify",
+            InputSource::AirPlay => "AirPlay",
+            InputSource::UsbFront => "USB Front",
+            InputSource::UsbRear => "USB Rear",
+            InputSource::OpticalIn => "Optical In",
+            InputSource::AnalogIn => "Analog In",
+            InputSource::Favorites => "Favorites",
+            InputSource::Other(s) => s.as_str(),
+        }
+    }
+
+    pub fn sublabel(&self) -> &'static str {
+        match self {
+            InputSource::InternetRadio => "vTuner / Web",
+            InputSource::MusicServer => "DLNA / UPnP",
+            InputSource::Spotify => "Connect",
+            InputSource::AirPlay => "Apple Audio",
+            InputSource::UsbFront => "Front Panel",
+            InputSource::UsbRear => "Rear Panel",
+            InputSource::OpticalIn => "Toslink Digital",
+            InputSource::AnalogIn => "RCA Stereo",
+            InputSource::Favorites => "Saved Presets",
+            InputSource::Other(_) => "Custom SI",
+        }
+    }
+
+    pub fn to_wire_command(&self, map: &InputCodeMap) -> String {
+        let code = match self {
+            InputSource::InternetRadio => &map.internet_radio,
+            InputSource::MusicServer => &map.music_server,
+            InputSource::Spotify => &map.spotify,
+            InputSource::AirPlay => &map.airplay,
+            InputSource::UsbFront => &map.usb_front,
+            InputSource::UsbRear => &map.usb_rear,
+            InputSource::OpticalIn => &map.optical_in,
+            InputSource::AnalogIn => &map.analog_in,
+            InputSource::Favorites => &map.favorites,
+            InputSource::Other(s) => s,
+        };
+        format!("SI{}", code.trim())
+    }
+
+    pub fn from_wire_code(raw: &str, map: &InputCodeMap) -> Self {
+        let norm = raw.trim().to_ascii_uppercase();
+        if norm == map.internet_radio.trim().to_ascii_uppercase()
+            || matches!(norm.as_str(), "IRADIO" | "INTERNET RADIO" | "NET/USB")
+        {
+            return InputSource::InternetRadio;
+        }
+        if norm == map.music_server.trim().to_ascii_uppercase()
+            || matches!(norm.as_str(), "SERVER" | "NET" | "MPLAY")
+        {
+            return InputSource::MusicServer;
+        }
+        if norm == map.spotify.trim().to_ascii_uppercase() || norm == "SPOTIFY" {
+            return InputSource::Spotify;
+        }
+        if norm == map.airplay.trim().to_ascii_uppercase() || norm == "AIRPLAY" {
+            return InputSource::AirPlay;
+        }
+        if norm == map.usb_front.trim().to_ascii_uppercase()
+            || matches!(norm.as_str(), "USB" | "USB/IPOD" | "USBF" | "IPOD")
+        {
+            return InputSource::UsbFront;
+        }
+        if norm == map.usb_rear.trim().to_ascii_uppercase()
+            || matches!(norm.as_str(), "USBR" | "USB2" | "USB REAR")
+        {
+            return InputSource::UsbRear;
+        }
+        if norm == map.optical_in.trim().to_ascii_uppercase()
+            || matches!(
+                norm.as_str(),
+                "DIGITALIN" | "AUXD" | "OPTICALIN" | "OPT" | "OPTICAL" | "DIGITAL IN"
+            )
+        {
+            return InputSource::OpticalIn;
+        }
+        if norm == map.analog_in.trim().to_ascii_uppercase()
+            || matches!(
+                norm.as_str(),
+                "AUXA" | "ANALOGIN" | "ANALOG" | "AUX1" | "AUX" | "ANALOG IN"
+            )
+        {
+            return InputSource::AnalogIn;
+        }
+        if norm == map.favorites.trim().to_ascii_uppercase() || norm == "FAVORITES" {
+            return InputSource::Favorites;
+        }
+        InputSource::Other(raw.trim().to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InputCodeMap {
+    pub internet_radio: String,
+    pub music_server: String,
+    pub spotify: String,
+    pub airplay: String,
+    pub usb_front: String,
+    pub usb_rear: String,
+    pub optical_in: String,
+    pub analog_in: String,
+    pub favorites: String,
+}
+
+impl Default for InputCodeMap {
+    fn default() -> Self {
+        Self {
+            internet_radio: "IRADIO".to_string(),
+            music_server: "SERVER".to_string(),
+            spotify: "SPOTIFY".to_string(),
+            airplay: "AIRPLAY".to_string(),
+            usb_front: "USB".to_string(),
+            usb_rear: "USBR".to_string(),
+            optical_in: "DIGITALIN".to_string(),
+            analog_in: "AUXA".to_string(),
+            favorites: "FAVORITES".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DimmerMode {
+    Bright,
+    Dim,
+    Dark,
+    Off,
+}
+
+impl DimmerMode {
+    pub fn all() -> &'static [DimmerMode] {
+        &[
+            DimmerMode::Bright,
+            DimmerMode::Dim,
+            DimmerMode::Dark,
+            DimmerMode::Off,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DimmerMode::Bright => "Bright",
+            DimmerMode::Dim => "Dim",
+            DimmerMode::Dark => "Dark",
+            DimmerMode::Off => "Off",
+        }
+    }
+
+    pub fn command(self) -> &'static str {
+        match self {
+            DimmerMode::Bright => "DIM BRI",
+            DimmerMode::Dim => "DIM DIM",
+            DimmerMode::Dark => "DIM DAR",
+            DimmerMode::Off => "DIM OFF",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IlluminationColor {
+    White,
+    Blue,
+    Green,
+    Orange,
+    Off,
+}
+
+impl IlluminationColor {
+    pub fn all() -> &'static [IlluminationColor] {
+        &[
+            IlluminationColor::White,
+            IlluminationColor::Blue,
+            IlluminationColor::Green,
+            IlluminationColor::Orange,
+            IlluminationColor::Off,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            IlluminationColor::White => "White",
+            IlluminationColor::Blue => "Blue",
+            IlluminationColor::Green => "Green",
+            IlluminationColor::Orange => "Orange",
+            IlluminationColor::Off => "Off",
+        }
+    }
+
+    pub fn command(self) -> &'static str {
+        match self {
+            IlluminationColor::White => "IL WHITE",
+            IlluminationColor::Blue => "IL BLUE",
+            IlluminationColor::Green => "IL GREEN",
+            IlluminationColor::Orange => "IL ORANGE",
+            IlluminationColor::Off => "IL OFF",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpeakerResponse {
+    #[default]
+    Off,
+    Mode1,
+    Mode2,
+    Mode3,
+    Mode4,
+    Mode5,
+}
+
+impl SpeakerResponse {
+    pub fn all() -> &'static [SpeakerResponse] {
+        &[
+            SpeakerResponse::Off,
+            SpeakerResponse::Mode1,
+            SpeakerResponse::Mode2,
+            SpeakerResponse::Mode3,
+            SpeakerResponse::Mode4,
+            SpeakerResponse::Mode5,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SpeakerResponse::Off => "Off",
+            SpeakerResponse::Mode1 => "1",
+            SpeakerResponse::Mode2 => "2",
+            SpeakerResponse::Mode3 => "3",
+            SpeakerResponse::Mode4 => "4",
+            SpeakerResponse::Mode5 => "5",
+        }
+    }
+
+    pub fn command(self) -> &'static str {
+        match self {
+            SpeakerResponse::Off => "PSSP OFF",
+            SpeakerResponse::Mode1 => "PSSP 1",
+            SpeakerResponse::Mode2 => "PSSP 2",
+            SpeakerResponse::Mode3 => "PSSP 3",
+            SpeakerResponse::Mode4 => "PSSP 4",
+            SpeakerResponse::Mode5 => "PSSP 5",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    One,
+    All,
+}
+
+impl RepeatMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            RepeatMode::Off => "RPT OFF",
+            RepeatMode::One => "RPT 1",
+            RepeatMode::All => "RPT ALL",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            RepeatMode::Off => RepeatMode::One,
+            RepeatMode::One => RepeatMode::All,
+            RepeatMode::All => RepeatMode::Off,
+        }
+    }
+
+    pub fn command(self) -> &'static str {
+        match self {
+            RepeatMode::Off => "NS9J",
+            RepeatMode::One => "NS9H",
+            RepeatMode::All => "NS9I",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShuffleMode {
+    #[default]
+    Off,
+    On,
+}
+
+impl ShuffleMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ShuffleMode::Off => "SHF OFF",
+            ShuffleMode::On => "SHF ON",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            ShuffleMode::Off => ShuffleMode::On,
+            ShuffleMode::On => ShuffleMode::Off,
+        }
+    }
+
+    pub fn command(self) -> &'static str {
+        match self {
+            ShuffleMode::Off => "NS9M",
+            ShuffleMode::On => "NS9K",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavCommand {
+    Up,
+    Down,
+    Left,
+    Right,
+    Enter,
+    Play,
+    Pause,
+    Stop,
+    Next,
+    Prev,
+    FastForward,
+    Rewind,
+    PageUp,
+    PageDown,
+    RefreshOsd,
+}
+
+impl NavCommand {
+    pub fn command(self) -> &'static str {
+        match self {
+            NavCommand::Up => "NS90",
+            NavCommand::Down => "NS91",
+            NavCommand::Left => "NS92",
+            NavCommand::Right => "NS93",
+            NavCommand::Enter => "NS94",
+            NavCommand::Play => "NS9A",
+            NavCommand::Pause => "NS9B",
+            NavCommand::Stop => "NS9C",
+            NavCommand::Next => "NS9D",
+            NavCommand::Prev => "NS9E",
+            NavCommand::FastForward => "NS9F",
+            NavCommand::Rewind => "NS9G",
+            NavCommand::PageUp => "NS9X",
+            NavCommand::PageDown => "NS9Y",
+            NavCommand::RefreshOsd => "NSE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NseLine {
+    pub text: String,
+    pub is_cursor: bool,
+    pub is_playable: bool,
+    pub is_directory: bool,
+    pub has_picture: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimerSchedule {
+    pub enabled: bool,
+    pub start_hour: u8,
+    pub start_min: u8,
+    pub stop_hour: u8,
+    pub stop_min: u8,
+    pub source_code: String,
+    pub preset: u8,
+}
+
+impl Default for TimerSchedule {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_hour: 7,
+            start_min: 0,
+            stop_hour: 8,
+            stop_min: 0,
+            source_code: "FV".to_string(),
+            preset: 1,
+        }
+    }
+}
+
+impl TimerSchedule {
+    pub fn timer_sources() -> &'static [(&'static str, &'static str, bool)] {
+        &[
+            ("FV", "Favorites", true),
+            ("IR", "Internet Radio", true),
+            ("SR", "Music Server", false),
+            ("US", "USB", false),
+            ("DI", "Optical In", false),
+            ("AU", "Analog In", false),
+        ]
+    }
+
+    pub fn format_command(&self, prefix: &str) -> String {
+        let needs_preset = matches!(self.source_code.as_str(), "FV" | "IR");
+        if needs_preset {
+            format!(
+                "{} P{:02}{:02}-P{:02}{:02} {}{:02}",
+                prefix,
+                self.start_hour.min(23),
+                self.start_min.min(59),
+                self.stop_hour.min(23),
+                self.stop_min.min(59),
+                self.source_code,
+                self.preset.clamp(1, 50)
+            )
+        } else {
+            format!(
+                "{} P{:02}{:02}-P{:02}{:02} {}",
+                prefix,
+                self.start_hour.min(23),
+                self.start_min.min(59),
+                self.stop_hour.min(23),
+                self.stop_min.min(59),
+                self.source_code
+            )
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ReceiverState {
+    pub power: PowerState,
+    pub volume: f32,
+    pub max_volume: f32,
+    pub muted: bool,
+    pub input: Option<InputSource>,
+    pub source_direct: bool,
+    pub dbb: bool,
+    pub bass_db: i8,
+    pub treble_db: i8,
+    pub balance: i8,
+    pub speaker_response: SpeakerResponse,
+    pub dimmer: Option<DimmerMode>,
+    pub illumination: Option<IlluminationColor>,
+    pub sleep_minutes: Option<u16>,
+    pub repeat: RepeatMode,
+    pub shuffle: ShuffleMode,
+    pub nse_lines: [NseLine; 9],
+    pub timer_once: TimerSchedule,
+    pub timer_every: TimerSchedule,
+    pub clock_display: Option<String>,
+    pub last_raw_rx: String,
+    pub input_map: InputCodeMap,
+}
+
+impl Default for ReceiverState {
+    fn default() -> Self {
+        Self {
+            power: PowerState::Unknown,
+            volume: 20.0,
+            max_volume: 60.0,
+            muted: false,
+            input: None,
+            source_direct: false,
+            dbb: false,
+            bass_db: 0,
+            treble_db: 0,
+            balance: 0,
+            speaker_response: SpeakerResponse::Off,
+            dimmer: None,
+            illumination: None,
+            sleep_minutes: None,
+            repeat: RepeatMode::Off,
+            shuffle: ShuffleMode::Off,
+            nse_lines: std::array::from_fn(|_| NseLine::default()),
+            timer_once: TimerSchedule::default(),
+            timer_every: TimerSchedule::default(),
+            clock_display: None,
+            last_raw_rx: String::new(),
+            input_map: InputCodeMap::default(),
+        }
+    }
+}
+
+impl ReceiverState {
+    pub fn apply_raw_frame(&mut self, raw: &[u8]) {
+        // Strip leading/trailing CR/LF bytes
+        let mut start = 0;
+        let mut end = raw.len();
+        while start < end && matches!(raw[start], b'\r' | b'\n') {
+            start += 1;
+        }
+        while end > start && matches!(raw[end - 1], b'\r' | b'\n') {
+            end -= 1;
+        }
+        let slice = &raw[start..end];
+        if slice.is_empty() {
+            return;
+        }
+
+        // Handle binary NSE0..NSE8 before lossy string conversion
+        if slice.len() >= 4 && &slice[0..3] == b"NSE" && slice[3].is_ascii_digit() {
+            let idx = (slice[3] - b'0') as usize;
+            if idx <= 8 {
+                let line = parse_nse_line(idx, slice);
+                self.last_raw_rx = format!("NSE{}: {}", idx, line.text);
+                self.nse_lines[idx] = line;
+                return;
+            }
+        }
+
+        let msg = String::from_utf8_lossy(slice).trim().to_string();
+        if msg.is_empty() {
+            return;
+        }
+        self.last_raw_rx = msg.clone();
+
+        // Power
+        if msg == "PWON" {
+            self.power = PowerState::On;
+            return;
+        }
+        if msg == "PWSTANDBY" {
+            self.power = PowerState::Standby;
+            return;
+        }
+
+        // Volume & Max Volume
+        if let Some(rest) = msg.strip_prefix("MVMAX ") {
+            if let Some(v) = parse_volume_token(rest) {
+                self.max_volume = v.max(10.0);
+            }
+            return;
+        }
+        if let Some(rest) = msg.strip_prefix("MV")
+            && !rest.starts_with("MAX")
+            && rest.chars().all(|c| c.is_ascii_digit())
+            && !rest.is_empty()
+        {
+            if let Some(v) = parse_volume_token(rest) {
+                self.volume = v.clamp(0.0, self.max_volume.max(60.0));
+            }
+            return;
+        }
+
+        // Mute
+        if msg == "MUON" {
+            self.muted = true;
+            return;
+        }
+        if msg == "MUOFF" {
+            self.muted = false;
+            return;
+        }
+
+        // Input Source (skip internal SI... parameter replies if any weird prefix)
+        if let Some(rest) = msg.strip_prefix("SI") {
+            let src = InputSource::from_wire_code(rest, &self.input_map);
+            self.input = Some(src);
+            return;
+        }
+
+        // Parameter Sound (PS...)
+        if let Some(rest) = msg.strip_prefix("PSSDI ") {
+            match rest.trim() {
+                "ON" => self.source_direct = true,
+                "OFF" => self.source_direct = false,
+                _ => {}
+            }
+            return;
+        }
+        if let Some(rest) = msg.strip_prefix("PSSDB ").or_else(|| msg.strip_prefix("PSDBB ")) {
+            match rest.trim() {
+                "ON" => self.dbb = true,
+                "OFF" => self.dbb = false,
+                _ => {}
+            }
+            return;
+        }
+        if let Some(rest) = msg.strip_prefix("PSBAS ") {
+            if let Ok(raw_val) = rest.trim().parse::<i32>() {
+                self.bass_db = (raw_val - 50).clamp(-10, 10) as i8;
+            }
+            return;
+        }
+        if let Some(rest) = msg.strip_prefix("PSTRE ") {
+            if let Ok(raw_val) = rest.trim().parse::<i32>() {
+                self.treble_db = (raw_val - 50).clamp(-10, 10) as i8;
+            }
+            return;
+        }
+        if let Some(rest) = msg.strip_prefix("PSBAL ") {
+            if let Ok(raw_val) = rest.trim().parse::<i32>() {
+                self.balance = (raw_val - 50).clamp(-6, 6) as i8;
+            }
+            return;
+        }
+        if let Some(rest) = msg.strip_prefix("PSSP ") {
+            self.speaker_response = match rest.trim() {
+                "OFF" => SpeakerResponse::Off,
+                "1" | "01" => SpeakerResponse::Mode1,
+                "2" | "02" => SpeakerResponse::Mode2,
+                "3" | "03" => SpeakerResponse::Mode3,
+                "4" | "04" => SpeakerResponse::Mode4,
+                "5" | "05" => SpeakerResponse::Mode5,
+                _ => self.speaker_response,
+            };
+            return;
+        }
+
+        // Dimmer
+        if let Some(rest) = msg.strip_prefix("DIM ") {
+            self.dimmer = match rest.trim() {
+                "BRI" => Some(DimmerMode::Bright),
+                "DIM" => Some(DimmerMode::Dim),
+                "DAR" => Some(DimmerMode::Dark),
+                "OFF" => Some(DimmerMode::Off),
+                _ => self.dimmer,
+            };
+            return;
+        }
+
+        // Front Illumination
+        if let Some(rest) = msg.strip_prefix("IL ") {
+            self.illumination = match rest.trim().to_ascii_uppercase().as_str() {
+                "WHITE" => Some(IlluminationColor::White),
+                "BLUE" => Some(IlluminationColor::Blue),
+                "GREEN" => Some(IlluminationColor::Green),
+                "ORANGE" => Some(IlluminationColor::Orange),
+                "OFF" => Some(IlluminationColor::Off),
+                _ => self.illumination,
+            };
+            return;
+        }
+
+        // Sleep Timer
+        if msg == "SLPOFF" {
+            self.sleep_minutes = None;
+            return;
+        }
+        if let Some(rest) = msg.strip_prefix("SLP")
+            && let Ok(mins) = rest.trim().parse::<u16>()
+        {
+            self.sleep_minutes = if mins == 0 { None } else { Some(mins) };
+            return;
+        }
+
+        // Repeat / Shuffle echoes if firmware sends NS9H..NS9M
+        match msg.as_str() {
+            "NS9H" => {
+                self.repeat = RepeatMode::One;
+                return;
+            }
+            "NS9I" => {
+                self.repeat = RepeatMode::All;
+                return;
+            }
+            "NS9J" => {
+                self.repeat = RepeatMode::Off;
+                return;
+            }
+            "NS9K" => {
+                self.shuffle = ShuffleMode::On;
+                return;
+            }
+            "NS9M" => {
+                self.shuffle = ShuffleMode::Off;
+                return;
+            }
+            _ => {}
+        }
+
+        // Timers: TOON/TOOFF, TEON/TEOFF, TSONCE ..., TSEVERY ...
+        match msg.as_str() {
+            "TOON" => {
+                self.timer_once.enabled = true;
+                return;
+            }
+            "TOOFF" => {
+                self.timer_once.enabled = false;
+                return;
+            }
+            "TEON" => {
+                self.timer_every.enabled = true;
+                return;
+            }
+            "TEOFF" => {
+                self.timer_every.enabled = false;
+                return;
+            }
+            _ => {}
+        }
+
+        if let Some(rest) = msg.strip_prefix("TSONCE ") {
+            parse_timer_payload(rest, &mut self.timer_once);
+            return;
+        }
+        if let Some(rest) = msg.strip_prefix("TSEVERY ") {
+            parse_timer_payload(rest, &mut self.timer_every);
+            return;
+        }
+
+        // Clock response (if returned by CLK?)
+        if let Some(rest) = msg.strip_prefix("CLK") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() && trimmed != "?" {
+                self.clock_display = Some(trimmed.to_string());
+            }
+        }
+    }
+}
+
+fn parse_volume_token(token: &str) -> Option<f32> {
+    let digits: String = token
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.len() == 2 {
+        digits.parse::<u16>().ok().map(|v| v as f32)
+    } else if digits.len() == 3 {
+        digits.parse::<u16>().ok().map(|v| v as f32 / 10.0)
+    } else if !digits.is_empty() {
+        digits.parse::<u16>().ok().map(|v| v as f32)
+    } else {
+        None
+    }
+}
+
+fn parse_nse_line(idx: usize, slice: &[u8]) -> NseLine {
+    // Format: "NSE" + digit + [flag byte for NSE1..NSE8] + UTF-8 text + optional \0 padding
+    let (flag, text_bytes) = if idx >= 1 && slice.len() > 4 {
+        (Some(slice[4]), &slice[5..])
+    } else if idx == 0 && slice.len() > 4 && slice[4] < 0x20 {
+        (Some(slice[4]), &slice[5..])
+    } else if slice.len() > 4 {
+        (None, &slice[4..])
+    } else {
+        (None, &slice[4..])
+    };
+
+    let clean_len = text_bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(text_bytes.len());
+    let text = String::from_utf8_lossy(&text_bytes[..clean_len])
+        .trim_end()
+        .to_string();
+
+    if let Some(f) = flag {
+        NseLine {
+            text,
+            is_cursor: (f & 0x10) != 0,
+            is_playable: (f & 0x02) != 0,
+            is_directory: (f & 0x01) != 0,
+            has_picture: (f & 0x80) != 0,
+        }
+    } else {
+        NseLine {
+            text,
+            ..Default::default()
+        }
+    }
+}
+
+fn parse_timer_payload(rest: &str, target: &mut TimerSchedule) {
+    // Expected: P0700-P0830 FV01 or P0700-P0830 AU
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if let Some(time_part) = parts.first()
+        && let Some((start_s, stop_s)) = time_part.split_once('-')
+    {
+        let start_digits: String = start_s.chars().filter(|c| c.is_ascii_digit()).collect();
+        let stop_digits: String = stop_s.chars().filter(|c| c.is_ascii_digit()).collect();
+        if start_digits.len() == 4
+            && let (Ok(sh), Ok(sm)) = (
+                start_digits[0..2].parse::<u8>(),
+                start_digits[2..4].parse::<u8>(),
+            )
+        {
+            target.start_hour = sh.min(23);
+            target.start_min = sm.min(59);
+        }
+        if stop_digits.len() == 4
+            && let (Ok(eh), Ok(em)) = (
+                stop_digits[0..2].parse::<u8>(),
+                stop_digits[2..4].parse::<u8>(),
+            )
+        {
+            target.stop_hour = eh.min(23);
+            target.stop_min = em.min(59);
+        }
+    }
+    if let Some(src_part) = parts.get(1) {
+        let s = src_part.trim();
+        if s.len() >= 2 {
+            target.source_code = s[0..2].to_ascii_uppercase();
+            if s.len() > 2
+                && let Ok(p) = s[2..].parse::<u8>()
+            {
+                target.preset = p.clamp(1, 50);
+            }
+        }
+    }
+}
+
+pub fn format_volume_command(level: u8) -> String {
+    format!("MV{:02}", level.min(98))
+}
+
+pub fn format_bass_command(db: i8) -> String {
+    let val = (50 + db.clamp(-10, 10) as i32) as u8;
+    format!("PSBAS {:02}", val)
+}
+
+pub fn format_treble_command(db: i8) -> String {
+    let val = (50 + db.clamp(-10, 10) as i32) as u8;
+    format!("PSTRE {:02}", val)
+}
+
+pub fn format_balance_command(bal: i8) -> String {
+    let val = (50 + bal.clamp(-6, 6) as i32) as u8;
+    format!("PSBAL {:02}", val)
+}
+
+pub fn format_sleep_command(minutes: Option<u16>) -> String {
+    match minutes {
+        None | Some(0) => "SLPOFF".to_string(),
+        Some(m) => format!("SLP{:03}", m.clamp(1, 120)),
+    }
+}
+
+pub fn format_favorite_recall(slot: u8) -> String {
+    format!("FV {:02}", slot.clamp(1, 50))
+}
+
+pub fn format_favorite_store(slot: u8) -> String {
+    format!("FVMEM {:02}", slot.clamp(1, 50))
+}
+
+pub fn initial_query_commands() -> Vec<String> {
+    vec![
+        "PW?".to_string(),
+        "MV?".to_string(),
+        "MU?".to_string(),
+        "SI?".to_string(),
+        "PSSDI ?".to_string(),
+        "PSSDB ?".to_string(),
+        "PSBAS ?".to_string(),
+        "PSTRE ?".to_string(),
+        "PSBAL ?".to_string(),
+        "PSSP ?".to_string(),
+        "DIM ?".to_string(),
+        "SLP ?".to_string(),
+        "TO?".to_string(),
+        "TE?".to_string(),
+        "NSE".to_string(),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_power_volume_and_mute() {
+        let mut s = ReceiverState::default();
+        s.apply_raw_frame(b"PWON");
+        assert_eq!(s.power, PowerState::On);
+
+        s.apply_raw_frame(b"MVMAX 60");
+        assert_eq!(s.max_volume, 60.0);
+
+        s.apply_raw_frame(b"MV34");
+        assert_eq!(s.volume, 34.0);
+
+        s.apply_raw_frame(b"MV345");
+        assert_eq!(s.volume, 34.5);
+
+        s.apply_raw_frame(b"MUON");
+        assert!(s.muted);
+
+        s.apply_raw_frame(b"MUOFF");
+        assert!(!s.muted);
+
+        s.apply_raw_frame(b"PWSTANDBY");
+        assert_eq!(s.power, PowerState::Standby);
+    }
+
+    #[test]
+    fn parses_inputs_and_aliases() {
+        let mut s = ReceiverState::default();
+        s.apply_raw_frame(b"SIIRADIO");
+        assert_eq!(s.input, Some(InputSource::InternetRadio));
+
+        s.apply_raw_frame(b"SIDIGITALIN");
+        assert_eq!(s.input, Some(InputSource::OpticalIn));
+
+        s.apply_raw_frame(b"SIAUXD");
+        assert_eq!(s.input, Some(InputSource::OpticalIn));
+
+        s.apply_raw_frame(b"SIANALOGIN");
+        assert_eq!(s.input, Some(InputSource::AnalogIn));
+
+        s.apply_raw_frame(b"SIUSB/IPOD");
+        assert_eq!(s.input, Some(InputSource::UsbFront));
+
+        s.apply_raw_frame(b"SISERVER");
+        assert_eq!(s.input, Some(InputSource::MusicServer));
+
+        s.apply_raw_frame(b"SISPOTIFY");
+        assert_eq!(s.input, Some(InputSource::Spotify));
+
+        s.apply_raw_frame(b"SIAIRPLAY");
+        assert_eq!(s.input, Some(InputSource::AirPlay));
+
+        s.apply_raw_frame(b"SIFAVORITES");
+        assert_eq!(s.input, Some(InputSource::Favorites));
+    }
+
+    #[test]
+    fn parses_tone_dimmer_sleep_and_timers() {
+        let mut s = ReceiverState::default();
+        s.apply_raw_frame(b"PSSDI ON");
+        assert!(s.source_direct);
+
+        s.apply_raw_frame(b"PSSDB ON");
+        assert!(s.dbb);
+
+        s.apply_raw_frame(b"PSBAS 54");
+        assert_eq!(s.bass_db, 4);
+
+        s.apply_raw_frame(b"PSTRE 47");
+        assert_eq!(s.treble_db, -3);
+
+        s.apply_raw_frame(b"PSBAL 48");
+        assert_eq!(s.balance, -2);
+
+        s.apply_raw_frame(b"PSSP 3");
+        assert_eq!(s.speaker_response, SpeakerResponse::Mode3);
+
+        s.apply_raw_frame(b"DIM DAR");
+        assert_eq!(s.dimmer, Some(DimmerMode::Dark));
+
+        s.apply_raw_frame(b"SLP045");
+        assert_eq!(s.sleep_minutes, Some(45));
+
+        s.apply_raw_frame(b"SLPOFF");
+        assert_eq!(s.sleep_minutes, None);
+
+        s.apply_raw_frame(b"TOON");
+        s.apply_raw_frame(b"TSONCE P0645-P0730 FV03");
+        assert!(s.timer_once.enabled);
+        assert_eq!(s.timer_once.start_hour, 6);
+        assert_eq!(s.timer_once.start_min, 45);
+        assert_eq!(s.timer_once.stop_hour, 7);
+        assert_eq!(s.timer_once.stop_min, 30);
+        assert_eq!(s.timer_once.source_code, "FV");
+        assert_eq!(s.timer_once.preset, 3);
+    }
+
+    #[test]
+    fn parses_nse_binary_flags_and_utf8_text() {
+        let mut s = ReceiverState::default();
+        s.apply_raw_frame(b"NSE0Internet Radio");
+        assert_eq!(s.nse_lines[0].text, "Internet Radio");
+
+        // Flag 0x12 = cursor (0x10) | playable (0x02)
+        let mut frame = Vec::from(&b"NSE1"[..]);
+        frame.push(0x12);
+        frame.extend_from_slice("BBC Radio 6 Music\0\0\0".as_bytes());
+        s.apply_raw_frame(&frame);
+
+        assert_eq!(s.nse_lines[1].text, "BBC Radio 6 Music");
+        assert!(s.nse_lines[1].is_cursor);
+        assert!(s.nse_lines[1].is_playable);
+        assert!(!s.nse_lines[1].is_directory);
+
+        // Flag 0x01 = directory
+        let mut dir_frame = Vec::from(&b"NSE2"[..]);
+        dir_frame.push(0x01);
+        dir_frame.extend_from_slice(b"Genres");
+        s.apply_raw_frame(&dir_frame);
+
+        assert_eq!(s.nse_lines[2].text, "Genres");
+        assert!(!s.nse_lines[2].is_cursor);
+        assert!(s.nse_lines[2].is_directory);
+    }
+
+    #[test]
+    fn formats_commands_cleanly() {
+        assert_eq!(format_volume_command(5), "MV05");
+        assert_eq!(format_bass_command(-4), "PSBAS 46");
+        assert_eq!(format_treble_command(6), "PSTRE 56");
+        assert_eq!(format_balance_command(0), "PSBAL 50");
+        assert_eq!(format_sleep_command(Some(30)), "SLP030");
+        assert_eq!(format_sleep_command(None), "SLPOFF");
+        assert_eq!(format_favorite_recall(7), "FV 07");
+        assert_eq!(format_favorite_store(12), "FVMEM 12");
+
+        let t = TimerSchedule {
+            enabled: true,
+            start_hour: 7,
+            start_min: 15,
+            stop_hour: 8,
+            stop_min: 0,
+            source_code: "FV".to_string(),
+            preset: 4,
+        };
+        assert_eq!(t.format_command("TSEVERY"), "TSEVERY P0715-P0800 FV04");
+    }
+}

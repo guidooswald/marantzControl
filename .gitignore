@@ -1,0 +1,5 @@
+/target
+*.pdb
+marantz-cr510.json
+.vscode/
+Thumbs.db
