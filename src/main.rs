@@ -8,10 +8,58 @@ mod telnet;
 mod theme;
 mod widgets;
 
+use std::env;
 use std::fs;
 use std::sync::Arc;
 
+use config::ThemeKind;
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily, ViewportBuilder};
+
+#[derive(Debug, Clone, Default)]
+pub struct LaunchOptions {
+    pub demo: bool,
+    pub theme_override: Option<ThemeKind>,
+    pub tab_override: Option<String>,
+    pub screenshot_path: Option<String>,
+}
+
+impl LaunchOptions {
+    fn from_args() -> Self {
+        let mut opts = Self::default();
+        let args: Vec<String> = env::args().skip(1).collect();
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--demo" => opts.demo = true,
+                "--theme" => {
+                    if let Some(val) = args.get(i + 1) {
+                        match val.to_ascii_lowercase().as_str() {
+                            "graphite" | "dark" => opts.theme_override = Some(ThemeKind::Graphite),
+                            "silver" | "light" => opts.theme_override = Some(ThemeKind::Silver),
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                }
+                "--tab" => {
+                    if let Some(val) = args.get(i + 1) {
+                        opts.tab_override = Some(val.to_ascii_lowercase());
+                        i += 1;
+                    }
+                }
+                "--screenshot" => {
+                    if let Some(val) = args.get(i + 1) {
+                        opts.screenshot_path = Some(val.clone());
+                        i += 1;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        opts
+    }
+}
 
 fn load_industrial_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -42,20 +90,22 @@ fn load_industrial_fonts(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result<()> {
+    let launch_opts = LaunchOptions::from_args();
+
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("Marantz M-CR510 Control")
-            .with_inner_size([1060.0, 680.0])
-            .with_min_inner_size([920.0, 590.0]),
+            .with_inner_size([1140.0, 730.0])
+            .with_min_inner_size([1020.0, 640.0]),
         ..Default::default()
     };
 
     eframe::run_native(
         "Marantz M-CR510 Control",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             load_industrial_fonts(&cc.egui_ctx);
-            Ok(Box::new(app::MarantzApp::new(cc)))
+            Ok(Box::new(app::MarantzApp::new(cc, launch_opts)))
         }),
     )
 }

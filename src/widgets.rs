@@ -1,5 +1,3 @@
-use std::f32::consts::PI;
-
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Response, Sense, Shape,
     Stroke, StrokeKind, Ui, Vec2,
@@ -45,6 +43,315 @@ pub fn status_led(painter: &egui::Painter, center: Pos2, radius: f32, color: Col
     }
 }
 
+fn fit_text_to_width(
+    painter: &egui::Painter,
+    text: &str,
+    font: &FontId,
+    max_width: f32,
+) -> String {
+    if max_width <= 8.0 {
+        return String::new();
+    }
+    let full = painter.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE);
+    if full.size().x <= max_width {
+        return text.to_string();
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let mut candidate: String = chars.iter().collect();
+        candidate.push('…');
+        let g = painter.layout_no_wrap(candidate.clone(), font.clone(), Color32::WHITE);
+        if g.size().x <= max_width {
+            return candidate;
+        }
+    }
+    "…".to_string()
+}
+
+pub fn hw_button(
+    ui: &mut Ui,
+    palette: &HardwarePalette,
+    label: &str,
+    width: f32,
+    height: f32,
+    active: bool,
+    enabled: bool,
+) -> Response {
+    hw_button_inner(
+        ui,
+        palette,
+        label,
+        FontId::new(12.0, FontFamily::Proportional),
+        width,
+        height,
+        active,
+        enabled,
+    )
+}
+
+pub fn hw_button_mono(
+    ui: &mut Ui,
+    palette: &HardwarePalette,
+    label: &str,
+    width: f32,
+    height: f32,
+    active: bool,
+    enabled: bool,
+) -> Response {
+    hw_button_inner(
+        ui,
+        palette,
+        label,
+        FontId::new(11.5, FontFamily::Monospace),
+        width,
+        height,
+        active,
+        enabled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hw_button_inner(
+    ui: &mut Ui,
+    palette: &HardwarePalette,
+    label: &str,
+    font: FontId,
+    width: f32,
+    height: f32,
+    active: bool,
+    enabled: bool,
+) -> Response {
+    let w = if width <= 0.0 {
+        ui.available_width().max(24.0)
+    } else {
+        width
+    };
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(w, height), sense);
+    let painter = ui.painter_at(rect);
+
+    let bg = if !enabled {
+        palette.disabled_bg
+    } else if active || response.hovered() {
+        palette.control_hover
+    } else {
+        palette.control_face
+    };
+
+    let border_col = if !enabled {
+        palette.border_subtle
+    } else if active || response.hovered() {
+        palette.accent_brass
+    } else {
+        palette.border_hairline
+    };
+
+    painter.rect(
+        rect,
+        CornerRadius::same(3),
+        bg,
+        Stroke::new(1.0_f32, border_col),
+        StrokeKind::Inside,
+    );
+
+    if active && enabled {
+        let bar = Rect::from_min_max(
+            Pos2::new(rect.left() + 1.0, rect.bottom() - 3.5),
+            Pos2::new(rect.right() - 1.0, rect.bottom() - 1.0),
+        );
+        painter.rect_filled(bar, CornerRadius::ZERO, palette.accent_brass);
+    }
+
+    let text_col = if !enabled {
+        palette.text_muted
+    } else if active {
+        palette.accent_brass
+    } else {
+        palette.text_primary
+    };
+
+    let fitted = fit_text_to_width(&painter, label, &font, rect.width() - 10.0);
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        fitted,
+        font,
+        text_col,
+    );
+
+    response
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hw_toggle_button(
+    ui: &mut Ui,
+    palette: &HardwarePalette,
+    label: &str,
+    active: bool,
+    led_color: Color32,
+    width: f32,
+    height: f32,
+    enabled: bool,
+) -> bool {
+    let w = if width <= 0.0 {
+        ui.available_width().max(40.0)
+    } else {
+        width
+    };
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(w, height), sense);
+    let painter = ui.painter_at(rect);
+
+    let bg = if !enabled {
+        palette.disabled_bg
+    } else if active || response.hovered() {
+        palette.control_hover
+    } else {
+        palette.control_face
+    };
+
+    let border = if !enabled {
+        palette.border_subtle
+    } else if active {
+        led_color.gamma_multiply(0.85)
+    } else if response.hovered() {
+        palette.accent_brass
+    } else {
+        palette.border_hairline
+    };
+
+    painter.rect(
+        rect,
+        CornerRadius::same(3),
+        bg,
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
+
+    let led_center = Pos2::new(rect.left() + 14.0, rect.center().y);
+    status_led(&painter, led_center, 4.0, led_color, active && enabled);
+
+    let font = FontId::new(12.0, FontFamily::Proportional);
+    let text_area_left = rect.left() + 24.0;
+    let text_area_right = rect.right() - 8.0;
+    let text_center = Pos2::new((text_area_left + text_area_right) * 0.5, rect.center().y);
+    let fitted = fit_text_to_width(&painter, label, &font, text_area_right - text_area_left);
+
+    painter.text(
+        text_center,
+        Align2::CENTER_CENTER,
+        fitted,
+        font,
+        if enabled {
+            palette.text_primary
+        } else {
+            palette.text_muted
+        },
+    );
+
+    enabled && response.clicked()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hw_swatch_button(
+    ui: &mut Ui,
+    palette: &HardwarePalette,
+    label: &str,
+    swatch_color: Color32,
+    active: bool,
+    width: f32,
+    height: f32,
+    enabled: bool,
+) -> Response {
+    let w = if width <= 0.0 {
+        ui.available_width().max(40.0)
+    } else {
+        width
+    };
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(w, height), sense);
+    let painter = ui.painter_at(rect);
+
+    let bg = if !enabled {
+        palette.disabled_bg
+    } else if active || response.hovered() {
+        palette.control_hover
+    } else {
+        palette.control_face
+    };
+
+    let border_col = if !enabled {
+        palette.border_subtle
+    } else if active || response.hovered() {
+        palette.accent_brass
+    } else {
+        palette.border_hairline
+    };
+
+    painter.rect(
+        rect,
+        CornerRadius::same(3),
+        bg,
+        Stroke::new(1.0_f32, border_col),
+        StrokeKind::Inside,
+    );
+
+    if active && enabled {
+        let bar = Rect::from_min_max(
+            Pos2::new(rect.left() + 1.0, rect.bottom() - 3.5),
+            Pos2::new(rect.right() - 1.0, rect.bottom() - 1.0),
+        );
+        painter.rect_filled(bar, CornerRadius::ZERO, palette.accent_brass);
+    }
+
+    let dot_center = Pos2::new(rect.left() + 14.0, rect.center().y);
+    painter.circle_filled(dot_center, 5.2, Color32::from_rgb(0x1C, 0x1A, 0x17));
+    painter.circle_filled(
+        dot_center,
+        4.0,
+        if enabled {
+            swatch_color
+        } else {
+            swatch_color.gamma_multiply(0.35)
+        },
+    );
+
+    let font = FontId::new(12.0, FontFamily::Proportional);
+    let text_area_left = rect.left() + 24.0;
+    let text_area_right = rect.right() - 8.0;
+    let text_center = Pos2::new((text_area_left + text_area_right) * 0.5, rect.center().y);
+    let fitted = fit_text_to_width(&painter, label, &font, text_area_right - text_area_left);
+
+    painter.text(
+        text_center,
+        Align2::CENTER_CENTER,
+        fitted,
+        font,
+        if !enabled {
+            palette.text_muted
+        } else if active {
+            palette.accent_brass
+        } else {
+            palette.text_primary
+        },
+    );
+
+    response
+}
+
 pub fn oled_display(
     ui: &mut Ui,
     palette: &HardwarePalette,
@@ -56,7 +363,6 @@ pub fn oled_display(
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
 
-    // Recessed glass window bezel
     painter.rect(
         rect,
         CornerRadius::same(3),
@@ -65,7 +371,6 @@ pub fn oled_display(
         StrokeKind::Inside,
     );
 
-    // Subtle inner top bevel shadow line
     painter.line_segment(
         [
             Pos2::new(rect.left() + 2.0, rect.top() + 1.5),
@@ -77,7 +382,6 @@ pub fn oled_display(
     let pad_x = rect.left() + 11.0;
     let right_x = rect.right() - 11.0;
 
-    // Top micro status strip inside OLED
     let mut badges: Vec<(&str, Color32)> = Vec::new();
     if demo_mode {
         badges.push(("DEMO", palette.accent_amber));
@@ -129,7 +433,6 @@ pub fn oled_display(
         );
     }
 
-    // Main 3-line OLED readout
     let (line0, line1, line2) = if !connected {
         (
             "NO LINK".to_string(),
@@ -177,7 +480,13 @@ pub fn oled_display(
             .skip(2)
             .find(|l| !l.text.is_empty() && l.text != l1)
             .map(|l| l.text.clone())
-            .unwrap_or_else(|| format!("VOL {:02} / {:02}", state.volume.round() as u8, state.max_volume.round() as u8));
+            .unwrap_or_else(|| {
+                format!(
+                    "VOL {:02} / {:02}",
+                    state.volume.round() as u8,
+                    state.max_volume.round() as u8
+                )
+            });
 
         (l0, l1, l2)
     };
@@ -226,11 +535,15 @@ pub fn rotary_volume_knob(
     enabled: bool,
 ) -> Option<u8> {
     let size = Vec2::splat(164.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let sense = if enabled {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
     let painter = ui.painter_at(rect);
     let center = rect.center();
 
-    // Drag & scroll interaction
     let mut new_vol: Option<u8> = None;
     if enabled {
         let max_v = max_volume.max(10.0);
@@ -258,16 +571,12 @@ pub fn rotary_volume_knob(
         }
     }
 
-    // Angles: 225° (bottom-left, 0) clockwise to -45° (bottom-right, max)
-    // Screen coordinates: +Y is down, so standard math angle -225° -> +45° clockwise.
-    // Let t in [0, 1] map to screen-angle from 135° (bottom-left) clockwise through 270° (top) to 405° (bottom-right).
     let start_deg = 135.0_f32;
     let sweep_deg = 270.0_f32;
     let max_v = max_volume.max(1.0);
     let norm = (volume / max_v).clamp(0.0, 1.0);
     let soft_norm = (soft_limit as f32 / max_v).clamp(0.0, 1.0);
 
-    // 31 radial tick marks around outer bezel
     let tick_count = 30usize;
     for i in 0..=tick_count {
         let t = i as f32 / tick_count as f32;
@@ -298,7 +607,6 @@ pub fn rotary_volume_knob(
         );
     }
 
-    // Active progress arc track
     let arc_r = 62.5;
     let steps = 48usize;
     let bg_pts: Vec<Pos2> = (0..=steps)
@@ -327,14 +635,12 @@ pub fn rotary_volume_knob(
         painter.add(Shape::line(act_pts, Stroke::new(2.5_f32, arc_col)));
     }
 
-    // Machined aluminum knob body
     let knob_r = 54.0;
     painter.circle_filled(center + Vec2::new(0.0, 2.0), knob_r + 1.5, palette.knob_rim_dark);
     painter.circle_filled(center, knob_r, palette.knob_body);
     painter.circle_stroke(center, knob_r, Stroke::new(1.2_f32, palette.knob_rim_light));
     painter.circle_stroke(center, knob_r - 3.5, Stroke::new(1.0_f32, palette.border_subtle));
 
-    // Chamfered pointer line
     let ptr_ang = (start_deg + sweep_deg * norm).to_radians();
     let ptr_dir = Vec2::new(ptr_ang.cos(), ptr_ang.sin());
     let ptr_col = if !enabled {
@@ -349,7 +655,6 @@ pub fn rotary_volume_knob(
         Stroke::new(2.4_f32, ptr_col),
     );
 
-    // Center recessed numeric readout
     let readout = if muted {
         "MUTE".to_string()
     } else {
@@ -377,10 +682,8 @@ pub fn rotary_volume_knob(
         palette.text_muted,
     );
 
-    // Subtle 0 / MAX labels at arc endpoints
     let left_ang = (start_deg - 10.0).to_radians();
     let right_ang = (start_deg + sweep_deg + 10.0).to_radians();
-    let _ = PI;
     painter.text(
         center + Vec2::new(left_ang.cos(), left_ang.sin()) * 73.0,
         Align2::CENTER_CENTER,
@@ -408,23 +711,26 @@ pub fn hardware_source_button(
     enabled: bool,
 ) -> Response {
     let desired = Vec2::new(ui.available_width(), 54.0);
-    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(desired, sense);
     let painter = ui.painter_at(rect);
 
     let bg = if !enabled {
-        palette.inset_well
-    } else if active {
-        palette.control_hover
-    } else if response.hovered() {
+        palette.disabled_bg
+    } else if active || response.hovered() {
         palette.control_hover
     } else {
         palette.control_face
     };
 
-    let stroke_col = if active && enabled {
+    let stroke_col = if !enabled {
+        palette.border_subtle
+    } else if active || response.hovered() {
         palette.accent_brass
-    } else if response.hovered() && enabled {
-        palette.accent_brass.gamma_multiply(0.65)
     } else {
         palette.border_hairline
     };
@@ -437,7 +743,6 @@ pub fn hardware_source_button(
         StrokeKind::Inside,
     );
 
-    // Top illuminated indicator bar when active
     if active && enabled {
         let bar = Rect::from_min_max(
             Pos2::new(rect.left() + 1.0, rect.top() + 1.0),
@@ -449,9 +754,9 @@ pub fn hardware_source_button(
     let title_col = if !enabled {
         palette.text_muted
     } else if active {
-        palette.text_primary
+        palette.accent_brass
     } else {
-        palette.text_primary.gamma_multiply(0.9)
+        palette.text_primary
     };
 
     painter.text(
@@ -472,59 +777,7 @@ pub fn hardware_source_button(
     response
 }
 
-pub fn rocker_switch(
-    ui: &mut Ui,
-    palette: &HardwarePalette,
-    label: &str,
-    active: bool,
-    led_color: Color32,
-    enabled: bool,
-) -> bool {
-    let desired = Vec2::new(ui.available_width().min(185.0), 34.0);
-    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
-    let painter = ui.painter_at(rect);
-
-    let bg = if !enabled {
-        palette.inset_well
-    } else if active || response.hovered() {
-        palette.control_hover
-    } else {
-        palette.control_face
-    };
-    let border = if active && enabled {
-        led_color.gamma_multiply(0.8)
-    } else if response.hovered() && enabled {
-        palette.accent_brass
-    } else {
-        palette.border_hairline
-    };
-
-    painter.rect(
-        rect,
-        CornerRadius::same(3),
-        bg,
-        Stroke::new(1.0_f32, border),
-        StrokeKind::Inside,
-    );
-
-    let led_center = Pos2::new(rect.left() + 14.0, rect.center().y);
-    status_led(&painter, led_center, 4.0, led_color, active && enabled);
-
-    painter.text(
-        Pos2::new(rect.left() + 26.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::new(12.0, FontFamily::Proportional),
-        if enabled {
-            palette.text_primary
-        } else {
-            palette.text_muted
-        },
-    );
-
-    enabled && response.clicked()
-}
-
+#[allow(clippy::too_many_arguments)]
 pub fn bipolar_fader(
     ui: &mut Ui,
     palette: &HardwarePalette,
@@ -535,146 +788,208 @@ pub fn bipolar_fader(
     readout: &str,
     enabled: bool,
 ) -> Option<i8> {
-    let mut updated: Option<i8> = None;
+    fader_row(
+        ui,
+        palette,
+        label,
+        value as f32,
+        min as f32,
+        max as f32,
+        true,
+        readout,
+        enabled,
+    )
+    .map(|v| (v.round() as i8).clamp(min, max))
+}
 
-    ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
-            Vec2::new(84.0, 28.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.label(
-                    egui::RichText::new(label)
-                        .size(12.0)
-                        .color(if enabled {
-                            palette.text_primary
-                        } else {
-                            palette.text_muted
-                        }),
-                );
-            },
-        );
+#[allow(clippy::too_many_arguments)]
+pub fn unipolar_fader(
+    ui: &mut Ui,
+    palette: &HardwarePalette,
+    label: &str,
+    value: u8,
+    min: u8,
+    max: u8,
+    readout: &str,
+    enabled: bool,
+) -> Option<u8> {
+    fader_row(
+        ui,
+        palette,
+        label,
+        value as f32,
+        min as f32,
+        max as f32,
+        false,
+        readout,
+        enabled,
+    )
+    .map(|v| (v.round() as u8).clamp(min, max))
+}
 
-        let track_w = (ui.available_width() - 68.0).max(110.0);
-        let (rect, response) = ui.allocate_exact_size(Vec2::new(track_w, 28.0), Sense::click_and_drag());
-        let painter = ui.painter_at(rect);
+#[allow(clippy::too_many_arguments)]
+fn fader_row(
+    ui: &mut Ui,
+    palette: &HardwarePalette,
+    label: &str,
+    value: f32,
+    min: f32,
+    max: f32,
+    bipolar: bool,
+    readout: &str,
+    enabled: bool,
+) -> Option<f32> {
+    let row_w = ui.available_width().max(260.0);
+    let sense = if enabled {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(row_w, 34.0), sense);
+    let painter = ui.painter_at(rect);
 
-        let span = (max - min) as f32;
-        let norm = ((value - min) as f32 / span).clamp(0.0, 1.0);
-        let pad = 10.0;
-        let left_x = rect.left() + pad;
-        let right_x = rect.right() - pad;
-        let usable = (right_x - left_x).max(1.0);
-        let cy = rect.center().y;
-        let center_x = left_x + usable * 0.5;
-        let thumb_x = left_x + usable * norm;
+    let cy = rect.center().y;
+    let label_x = rect.left() + 4.0;
+    let left_x = rect.left() + 96.0;
+    let right_x = (rect.right() - 74.0).max(left_x + 40.0);
+    let usable = (right_x - left_x).max(1.0);
+    let readout_x = rect.right() - 4.0;
 
-        if enabled {
-            if response.double_clicked() {
-                if value != 0 {
-                    updated = Some(0);
-                }
-            } else if (response.clicked() || response.dragged())
-                && let Some(pos) = response.interact_pointer_pos()
-            {
-                let t = ((pos.x - left_x) / usable).clamp(0.0, 1.0);
-                let v = (min as f32 + t * span).round() as i8;
-                if v != value {
+    let span = (max - min).max(1.0);
+    let norm = ((value - min) / span).clamp(0.0, 1.0);
+    let center_x = left_x + usable * 0.5;
+    let thumb_x = left_x + usable * norm;
+
+    let mut updated: Option<f32> = None;
+    if enabled {
+        if bipolar && response.double_clicked() {
+            if value.abs() > 0.01 {
+                updated = Some(0.0);
+            }
+        } else if (response.clicked() || response.dragged())
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            let t = ((pos.x - left_x) / usable).clamp(0.0, 1.0);
+            let v = (min + t * span).round();
+            if (v - value).abs() > 0.01 {
+                updated = Some(v);
+            }
+        } else if response.hovered() {
+            let scroll = ui.input(|i| i.raw_scroll_delta.y);
+            if scroll.abs() > 0.5 {
+                let step = if scroll > 0.0 { 1.0 } else { -1.0 };
+                let v = (value + step).clamp(min, max).round();
+                if (v - value).abs() > 0.01 {
                     updated = Some(v);
-                }
-            } else if response.hovered() {
-                let scroll = ui.input(|i| i.raw_scroll_delta.y);
-                if scroll.abs() > 0.5 {
-                    let step = if scroll > 0.0 { 1 } else { -1 };
-                    let v = (value + step).clamp(min, max);
-                    if v != value {
-                        updated = Some(v);
-                    }
                 }
             }
         }
+    }
 
-        // Groove background
-        let groove = Rect::from_min_max(Pos2::new(left_x, cy - 2.5), Pos2::new(right_x, cy + 2.5));
-        painter.rect(
-            groove,
-            CornerRadius::same(1),
-            palette.inset_well,
-            Stroke::new(1.0_f32, palette.border_subtle),
-            StrokeKind::Inside,
-        );
-
-        // Center detent tick
-        painter.line_segment(
-            [Pos2::new(center_x, cy - 8.0), Pos2::new(center_x, cy + 8.0)],
-            Stroke::new(1.2_f32, palette.text_muted),
-        );
-
-        // Active bar from center to thumb
+    // Fixed-column Label
+    painter.text(
+        Pos2::new(label_x, cy),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::new(12.0, FontFamily::Proportional),
         if enabled {
-            let (fill_l, fill_r) = if thumb_x >= center_x {
+            palette.text_primary
+        } else {
+            palette.text_muted
+        },
+    );
+
+    // 5 subtle graduation ticks behind the groove
+    for step in 0..=4 {
+        let t = step as f32 / 4.0;
+        let tx = left_x + usable * t;
+        let is_mid = bipolar && step == 2;
+        let tick_h = if is_mid { 9.0 } else { 5.0 };
+        painter.line_segment(
+            [Pos2::new(tx, cy - tick_h), Pos2::new(tx, cy + tick_h)],
+            Stroke::new(
+                if is_mid { 1.2_f32 } else { 1.0_f32 },
+                if is_mid {
+                    palette.text_secondary
+                } else {
+                    palette.border_hairline
+                },
+            ),
+        );
+    }
+
+    // Groove background
+    let groove = Rect::from_min_max(Pos2::new(left_x, cy - 2.5), Pos2::new(right_x, cy + 2.5));
+    painter.rect(
+        groove,
+        CornerRadius::same(1),
+        palette.inset_well,
+        Stroke::new(1.0_f32, palette.border_subtle),
+        StrokeKind::Inside,
+    );
+
+    // Active fill bar
+    if enabled {
+        let (fill_l, fill_r) = if bipolar {
+            if thumb_x >= center_x {
                 (center_x, thumb_x)
             } else {
                 (thumb_x, center_x)
-            };
-            if (fill_r - fill_l) > 1.0 {
-                let fill_rect =
-                    Rect::from_min_max(Pos2::new(fill_l, cy - 2.0), Pos2::new(fill_r, cy + 2.0));
-                painter.rect_filled(fill_rect, CornerRadius::ZERO, palette.accent_brass);
             }
+        } else {
+            (left_x, thumb_x)
+        };
+        if (fill_r - fill_l) > 1.0 {
+            let fill_rect =
+                Rect::from_min_max(Pos2::new(fill_l, cy - 2.0), Pos2::new(fill_r, cy + 2.0));
+            painter.rect_filled(fill_rect, CornerRadius::ZERO, palette.accent_brass);
         }
+    }
 
-        // Machined rectangular thumb cap
-        let thumb_rect = Rect::from_center_size(Pos2::new(thumb_x, cy), Vec2::new(11.0, 18.0));
-        painter.rect(
-            thumb_rect,
-            CornerRadius::same(2),
+    // Machined rectangular thumb cap
+    let thumb_rect = Rect::from_center_size(Pos2::new(thumb_x, cy), Vec2::new(12.0, 20.0));
+    painter.rect(
+        thumb_rect,
+        CornerRadius::same(2),
+        if enabled {
+            palette.control_hover
+        } else {
+            palette.disabled_bg
+        },
+        Stroke::new(
+            1.0_f32,
             if enabled {
-                palette.control_hover
+                palette.accent_brass
             } else {
-                palette.deck_panel
+                palette.border_subtle
             },
-            Stroke::new(
-                1.0_f32,
-                if enabled {
-                    palette.accent_brass
-                } else {
-                    palette.border_subtle
-                },
-            ),
-            StrokeKind::Inside,
-        );
-        painter.line_segment(
-            [
-                Pos2::new(thumb_x, cy - 5.0),
-                Pos2::new(thumb_x, cy + 5.0),
-            ],
-            Stroke::new(
-                1.2_f32,
-                if enabled {
-                    palette.accent_amber
-                } else {
-                    palette.text_muted
-                },
-            ),
-        );
+        ),
+        StrokeKind::Inside,
+    );
+    painter.line_segment(
+        [Pos2::new(thumb_x, cy - 5.5), Pos2::new(thumb_x, cy + 5.5)],
+        Stroke::new(
+            1.2_f32,
+            if enabled {
+                palette.accent_amber
+            } else {
+                palette.text_muted
+            },
+        ),
+    );
 
-        ui.allocate_ui_with_layout(
-            Vec2::new(58.0, 28.0),
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| {
-                ui.label(
-                    egui::RichText::new(readout)
-                        .monospace()
-                        .size(12.0)
-                        .color(if enabled {
-                            palette.text_primary
-                        } else {
-                            palette.text_muted
-                        }),
-                );
-            },
-        );
-    });
+    // Fixed-column Readout
+    painter.text(
+        Pos2::new(readout_x, cy),
+        Align2::RIGHT_CENTER,
+        readout,
+        FontId::new(12.0, FontFamily::Monospace),
+        if enabled {
+            palette.text_primary
+        } else {
+            palette.text_muted
+        },
+    );
 
     updated
 }
