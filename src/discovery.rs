@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,7 +10,7 @@ pub struct DiscoveredDevice {
     pub ip: String,
     pub name: String,
     pub model: String,
-    pub is_marantz: bool,
+    pub mdns_host: Option<String>,
 }
 
 pub fn scan_lan_async(
@@ -18,24 +18,145 @@ pub fn scan_lan_async(
 ) -> mpsc::Receiver<Vec<DiscoveredDevice>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let results = discover_ssdp_devices();
+        let results = discover_marantz_devices();
         let _ = tx.send(results);
         egui_ctx.request_repaint();
     });
     rx
 }
 
-fn discover_ssdp_devices() -> Vec<DiscoveredDevice> {
-    let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
-        return Vec::new();
-    };
-    let _ = socket.set_read_timeout(Some(Duration::from_millis(250)));
+pub fn is_marantz_match(
+    name: &str,
+    model: &str,
+    manufacturer: &str,
+    server: &str,
+    location: &str,
+    mdns_host: Option<&str>,
+) -> bool {
+    let combined = format!(
+        "{name} {model} {manufacturer} {server} {location} {}",
+        mdns_host.unwrap_or("")
+    )
+    .to_ascii_lowercase();
 
-    let targets = [
+    const MARKERS: &[&str] = &[
+        "marantz",
+        "m-cr510",
+        "m-cr610",
+        "m-cr",
+        "cr510",
+        "cr-510",
+        "melody stream",
+        "melody media",
+    ];
+    MARKERS.iter().any(|m| combined.contains(m))
+}
+
+#[derive(Default)]
+struct MergedDevice {
+    name: String,
+    model: String,
+    manufacturer: String,
+    server: String,
+    location: String,
+    mdns_host: Option<String>,
+}
+
+fn discover_marantz_devices() -> Vec<DiscoveredDevice> {
+    let mut by_ip: BTreeMap<String, MergedDevice> = BTreeMap::new();
+
+    // Run mDNS and SSDP concurrently so total scan latency stays ~2.4s
+    let mdns_handle = thread::spawn(discover_mdns_entries);
+    let ssdp_entries = discover_ssdp_entries();
+
+    for (ip, entry) in ssdp_entries {
+        by_ip.insert(ip, entry);
+    }
+
+    if let Ok(mdns_entries) = mdns_handle.join() {
+        for (ip, mdns) in mdns_entries {
+            let slot = by_ip.entry(ip).or_default();
+            if slot.mdns_host.is_none() {
+                slot.mdns_host = mdns.mdns_host;
+            }
+            if slot.name.is_empty() && !mdns.name.is_empty() {
+                slot.name = mdns.name;
+            }
+            if slot.model.is_empty() && !mdns.model.is_empty() {
+                slot.model = mdns.model;
+            }
+        }
+    }
+
+    // Native OS mDNS fallback for Marantz-M-CR510.local
+    for host in ["Marantz-M-CR510.local", "Marantz-M-CR610.local"] {
+        if let Ok(addrs) = (host, 23u16).to_socket_addrs() {
+            for addr in addrs {
+                if let std::net::IpAddr::V4(v4) = addr.ip() {
+                    let ip = v4.to_string();
+                    let slot = by_ip.entry(ip).or_default();
+                    if slot.mdns_host.is_none() {
+                        slot.mdns_host = Some(host.to_string());
+                    }
+                    if slot.name.is_empty() {
+                        slot.name = "Marantz M-CR510".to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    let mut devices: Vec<DiscoveredDevice> = by_ip
+        .into_iter()
+        .filter(|(_, d)| {
+            is_marantz_match(
+                &d.name,
+                &d.model,
+                &d.manufacturer,
+                &d.server,
+                &d.location,
+                d.mdns_host.as_deref(),
+            )
+        })
+        .map(|(ip, d)| {
+            let name = if !d.name.is_empty() {
+                d.name
+            } else if let Some(host) = &d.mdns_host {
+                host.trim_end_matches(".local").to_string()
+            } else {
+                "Marantz Network Receiver".to_string()
+            };
+            let model = if !d.model.is_empty() {
+                d.model
+            } else if !d.server.is_empty() {
+                d.server
+            } else {
+                "Marantz Audio".to_string()
+            };
+            DiscoveredDevice {
+                ip,
+                name,
+                model,
+                mdns_host: d.mdns_host,
+            }
+        })
+        .collect();
+
+    devices.sort_by(|a, b| a.ip.cmp(&b.ip));
+    devices
+}
+
+fn discover_ssdp_entries() -> BTreeMap<String, MergedDevice> {
+    let mut out: BTreeMap<String, MergedDevice> = BTreeMap::new();
+    let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+        return out;
+    };
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(200)));
+
+    for st in [
         "urn:schemas-upnp-org:device:MediaRenderer:1",
         "ssdp:all",
-    ];
-    for st in targets {
+    ] {
         let req = format!(
             "M-SEARCH * HTTP/1.1\r\n\
              HOST: 239.255.255.250:1900\r\n\
@@ -46,68 +167,245 @@ fn discover_ssdp_devices() -> Vec<DiscoveredDevice> {
         let _ = socket.send_to(req.as_bytes(), "239.255.255.250:1900");
     }
 
-    let deadline = Instant::now() + Duration::from_millis(2400);
-    let mut found: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let deadline = Instant::now() + Duration::from_millis(2000);
     let mut buf = [0u8; 4096];
 
     while Instant::now() < deadline {
-        match socket.recv_from(&mut buf) {
-            Ok((len, addr)) => {
-                let ip = addr.ip().to_string();
-                let text = String::from_utf8_lossy(&buf[..len]);
-                let location = extract_header(&text, "LOCATION");
-                let server = extract_header(&text, "SERVER");
-                let entry = found.entry(ip).or_insert_with(|| (String::new(), String::new()));
-                if entry.0.is_empty() && !location.is_empty() {
-                    entry.0 = location;
-                }
-                if entry.1.is_empty() && !server.is_empty() {
-                    entry.1 = server;
-                }
+        if let Ok((len, addr)) = socket.recv_from(&mut buf) {
+            let ip = addr.ip().to_string();
+            let text = String::from_utf8_lossy(&buf[..len]);
+            let location = extract_header(&text, "LOCATION");
+            let server = extract_header(&text, "SERVER");
+            let entry = out.entry(ip).or_default();
+            if entry.location.is_empty() && !location.is_empty() {
+                entry.location = location;
             }
-            Err(_) => continue,
+            if entry.server.is_empty() && !server.is_empty() {
+                entry.server = server;
+            }
         }
     }
 
-    let mut devices: Vec<DiscoveredDevice> = found
-        .into_iter()
-        .map(|(ip, (location, server))| {
-            let mut name = String::new();
-            let mut model = String::new();
-            if !location.is_empty()
-                && let Some((friendly, mdl)) = fetch_upnp_xml_info(&location)
-            {
-                name = friendly;
-                model = mdl;
-            }
-            let combined = format!("{name} {model} {server} {location}").to_ascii_lowercase();
-            let is_marantz = combined.contains("marantz")
-                || combined.contains("m-cr")
-                || combined.contains("cr510")
-                || combined.contains("denon")
-                || combined.contains("dm-");
+    for entry in out.values_mut() {
+        if !entry.location.is_empty()
+            && let Some((friendly, model, mfr)) = fetch_upnp_xml_info(&entry.location)
+        {
+            entry.name = friendly;
+            entry.model = model;
+            entry.manufacturer = mfr;
+        }
+    }
 
-            if name.is_empty() {
-                name = if is_marantz {
-                    "Marantz Network Receiver".to_string()
-                } else {
-                    "UPnP Device".to_string()
-                };
-            }
-            if model.is_empty() && !server.is_empty() {
-                model = server;
-            }
-            DiscoveredDevice {
-                ip,
-                name,
-                model,
-                is_marantz,
-            }
-        })
-        .collect();
+    out
+}
 
-    devices.sort_by(|a, b| b.is_marantz.cmp(&a.is_marantz).then(a.ip.cmp(&b.ip)));
-    devices
+fn discover_mdns_entries() -> BTreeMap<String, MergedDevice> {
+    let mut out: BTreeMap<String, MergedDevice> = BTreeMap::new();
+    let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+        return out;
+    };
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = socket.set_multicast_ttl_v4(255);
+
+    let mdns_dest = "224.0.0.251:5353";
+    // DNS-SD PTR queries (QTYPE=12) + direct A queries (QTYPE=1)
+    let queries: [(&str, u16); 5] = [
+        ("_raop._tcp.local", 12),
+        ("_http._tcp.local", 12),
+        ("_spotify-connect._tcp.local", 12),
+        ("Marantz-M-CR510.local", 1),
+        ("Marantz-M-CR610.local", 1),
+    ];
+    for (name, qtype) in queries {
+        let pkt = build_mdns_query(name, qtype);
+        let _ = socket.send_to(&pkt, mdns_dest);
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(2000);
+    let mut buf = [0u8; 4096];
+
+    let mut a_records: Vec<(String, Ipv4Addr)> = Vec::new();
+    let mut host_hints: Vec<(String, String)> = Vec::new();
+
+    while Instant::now() < deadline {
+        if let Ok((len, _addr)) = socket.recv_from(&mut buf) {
+            let parsed = parse_mdns_response(&buf[..len]);
+            a_records.extend(parsed.a_records);
+            host_hints.extend(parsed.host_hints);
+        }
+    }
+
+    for (host_name, ip) in a_records {
+        let ip_str = ip.to_string();
+        let lower = host_name.to_ascii_lowercase();
+        let hint_name = host_hints
+            .iter()
+            .find(|(target, _)| target.eq_ignore_ascii_case(&host_name))
+            .map(|(_, label)| label.clone())
+            .unwrap_or_default();
+
+        if is_marantz_match(&hint_name, "", "", "", "", Some(&lower)) {
+            let entry = out.entry(ip_str).or_default();
+            entry.mdns_host = Some(host_name.trim_end_matches('.').to_string());
+            if !hint_name.is_empty() {
+                entry.name = hint_name;
+            }
+        }
+    }
+
+    out
+}
+
+fn build_mdns_query(domain: &str, qtype: u16) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(64);
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ID
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // Flags (Standard query)
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+
+    for label in domain.trim_end_matches('.').split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            continue;
+        }
+        pkt.push(bytes.len() as u8);
+        pkt.extend_from_slice(bytes);
+    }
+    pkt.push(0); // Root label
+    pkt.extend_from_slice(&qtype.to_be_bytes());
+    pkt.extend_from_slice(&0x8001u16.to_be_bytes()); // QU (unicast response) + IN class
+    pkt
+}
+
+#[derive(Default)]
+struct ParsedMdnsPacket {
+    a_records: Vec<(String, Ipv4Addr)>,
+    host_hints: Vec<(String, String)>,
+}
+
+fn parse_mdns_response(pkt: &[u8]) -> ParsedMdnsPacket {
+    let mut out = ParsedMdnsPacket::default();
+    if pkt.len() < 12 {
+        return out;
+    }
+
+    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
+    let nscount = u16::from_be_bytes([pkt[8], pkt[9]]) as usize;
+    let arcount = u16::from_be_bytes([pkt[10], pkt[11]]) as usize;
+
+    let mut offset = 12usize;
+    for _ in 0..qdcount {
+        let Some((_, next)) = parse_dns_name(pkt, offset) else {
+            return out;
+        };
+        if next + 4 > pkt.len() {
+            return out;
+        }
+        offset = next + 4;
+    }
+
+    let total_rrs = ancount + nscount + arcount;
+    for _ in 0..total_rrs {
+        let Some((rr_name, after_name)) = parse_dns_name(pkt, offset) else {
+            break;
+        };
+        if after_name + 10 > pkt.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([pkt[after_name], pkt[after_name + 1]]);
+        let rdlength = u16::from_be_bytes([pkt[after_name + 8], pkt[after_name + 9]]) as usize;
+        let rdata_start = after_name + 10;
+        if rdata_start + rdlength > pkt.len() {
+            break;
+        }
+
+        match rtype {
+            // A record
+            1 if rdlength == 4 => {
+                let ip = Ipv4Addr::new(
+                    pkt[rdata_start],
+                    pkt[rdata_start + 1],
+                    pkt[rdata_start + 2],
+                    pkt[rdata_start + 3],
+                );
+                out.a_records.push((rr_name, ip));
+            }
+            // PTR record
+            12 => {
+                if let Some((target, _)) = parse_dns_name(pkt, rdata_start) {
+                    let friendly = clean_service_instance(&target);
+                    if !friendly.is_empty() {
+                        out.host_hints.push((target, friendly));
+                    }
+                }
+            }
+            // SRV record: priority(2) + weight(2) + port(2) + target
+            33 if rdlength > 6 => {
+                if let Some((target, _)) = parse_dns_name(pkt, rdata_start + 6) {
+                    let friendly = clean_service_instance(&rr_name);
+                    if !friendly.is_empty() {
+                        out.host_hints.push((target, friendly));
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        offset = rdata_start + rdlength;
+    }
+
+    out
+}
+
+fn clean_service_instance(name: &str) -> String {
+    let head = name.split("._").next().unwrap_or(name);
+    // RAOP instances look like "0005CD3A1234@Marantz M-CR510"
+    let stripped = match head.split_once('@') {
+        Some((_, right)) => right,
+        None => head,
+    };
+    stripped.trim().to_string()
+}
+
+fn parse_dns_name(pkt: &[u8], start: usize) -> Option<(String, usize)> {
+    let mut labels: Vec<String> = Vec::new();
+    let mut pos = start;
+    let mut end_offset = None;
+    let mut jumps = 0usize;
+
+    while pos < pkt.len() {
+        let len = pkt[pos];
+        if len == 0 {
+            if end_offset.is_none() {
+                end_offset = Some(pos + 1);
+            }
+            break;
+        }
+        if (len & 0xC0) == 0xC0 {
+            if pos + 1 >= pkt.len() || jumps >= 16 {
+                return None;
+            }
+            let ptr = (((len & 0x3F) as usize) << 8) | (pkt[pos + 1] as usize);
+            if end_offset.is_none() {
+                end_offset = Some(pos + 2);
+            }
+            pos = ptr;
+            jumps += 1;
+            continue;
+        }
+        let label_len = len as usize;
+        pos += 1;
+        if pos + label_len > pkt.len() {
+            return None;
+        }
+        labels.push(String::from_utf8_lossy(&pkt[pos..pos + label_len]).to_string());
+        pos += label_len;
+    }
+
+    end_offset.map(|end| (labels.join("."), end))
 }
 
 fn extract_header(resp: &str, name: &str) -> String {
@@ -122,7 +420,7 @@ fn extract_header(resp: &str, name: &str) -> String {
     String::new()
 }
 
-fn fetch_upnp_xml_info(url: &str) -> Option<(String, String)> {
+fn fetch_upnp_xml_info(url: &str) -> Option<(String, String, String)> {
     let without_scheme = url.strip_prefix("http://")?;
     let (host_port, path) = match without_scheme.find('/') {
         Some(idx) => (&without_scheme[..idx], &without_scheme[idx..]),
@@ -139,10 +437,11 @@ fn fetch_upnp_xml_info(url: &str) -> Option<(String, String)> {
     let body = String::from_utf8_lossy(&raw);
     let friendly = extract_xml_tag(&body, "friendlyName").unwrap_or_default();
     let model = extract_xml_tag(&body, "modelName").unwrap_or_default();
-    if friendly.is_empty() && model.is_empty() {
+    let mfr = extract_xml_tag(&body, "manufacturer").unwrap_or_default();
+    if friendly.is_empty() && model.is_empty() && mfr.is_empty() {
         None
     } else {
-        Some((friendly, model))
+        Some((friendly, model, mfr))
     }
 }
 
@@ -152,4 +451,98 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     let start = xml.find(&open)? + open.len();
     let end = xml[start..].find(&close)? + start;
     Some(xml[start..end].trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_only_marantz_devices() {
+        assert!(is_marantz_match(
+            "",
+            "",
+            "",
+            "",
+            "",
+            Some("Marantz-M-CR510.local")
+        ));
+        assert!(is_marantz_match(
+            "Living Room",
+            "M-CR510",
+            "Marantz",
+            "",
+            "",
+            None
+        ));
+        assert!(!is_marantz_match(
+            "Synology DiskStation",
+            "DS920+",
+            "Synology",
+            "Linux/3.10 UPnP/1.0",
+            "http://192.168.1.10:5000/desc.xml",
+            Some("DiskStation.local")
+        ));
+        assert!(!is_marantz_match(
+            "Sonos One",
+            "Sonos",
+            "Sonos, Inc.",
+            "",
+            "",
+            Some("SonosZP.local")
+        ));
+    }
+
+    #[test]
+    fn parses_mdns_a_and_srv_with_pointer_compression() {
+        // Build a synthetic mDNS response with:
+        // Answer 1: SRV for "0005CD3A1122@Marantz M-CR510._raop._tcp.local" -> "Marantz-M-CR510.local"
+        // Answer 2: A for pointer to "Marantz-M-CR510.local" -> 192.168.1.234
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&0u16.to_be_bytes()); // ID
+        pkt.extend_from_slice(&0x8400u16.to_be_bytes()); // Response + AA
+        pkt.extend_from_slice(&0u16.to_be_bytes()); // QDCOUNT
+        pkt.extend_from_slice(&2u16.to_be_bytes()); // ANCOUNT = 2
+        pkt.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+        pkt.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+
+        // RR1 name: 0005CD3A1122@Marantz M-CR510._raop._tcp.local
+        for lbl in ["0005CD3A1122@Marantz M-CR510", "_raop", "_tcp", "local"] {
+            pkt.push(lbl.len() as u8);
+            pkt.extend_from_slice(lbl.as_bytes());
+        }
+        pkt.push(0);
+        pkt.extend_from_slice(&33u16.to_be_bytes()); // SRV
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // IN
+        pkt.extend_from_slice(&120u32.to_be_bytes()); // TTL
+        // Target offset starts at: current pkt.len() + 2 (rdlength) + 6 (prio/weight/port)
+        let target_offset = pkt.len() + 2 + 6;
+        let srv_rdlen = 6 + (1 + 15 + 1 + 5 + 1); // "Marantz-M-CR510" (15) + "local" (5)
+        pkt.extend_from_slice(&(srv_rdlen as u16).to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.extend_from_slice(&5000u16.to_be_bytes());
+        pkt.push(15);
+        pkt.extend_from_slice(b"Marantz-M-CR510");
+        pkt.push(5);
+        pkt.extend_from_slice(b"local");
+        pkt.push(0);
+
+        // RR2 name: pointer to target_offset ("Marantz-M-CR510.local")
+        let ptr = 0xC000u16 | (target_offset as u16);
+        pkt.extend_from_slice(&ptr.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // A
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // IN
+        pkt.extend_from_slice(&120u32.to_be_bytes()); // TTL
+        pkt.extend_from_slice(&4u16.to_be_bytes()); // RDLENGTH = 4
+        pkt.extend_from_slice(&[192, 168, 1, 234]);
+
+        let parsed = parse_mdns_response(&pkt);
+        assert_eq!(parsed.a_records.len(), 1);
+        assert_eq!(parsed.a_records[0].0, "Marantz-M-CR510.local");
+        assert_eq!(parsed.a_records[0].1, Ipv4Addr::new(192, 168, 1, 234));
+        assert_eq!(parsed.host_hints.len(), 1);
+        assert_eq!(parsed.host_hints[0].0, "Marantz-M-CR510.local");
+        assert_eq!(parsed.host_hints[0].1, "Marantz M-CR510");
+    }
 }

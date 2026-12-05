@@ -331,16 +331,18 @@ impl MarantzApp {
                                 );
 
                                 ui.add_sized(
-                                    [128.0, 26.0],
+                                    [152.0, 30.0],
                                     egui::TextEdit::singleline(&mut self.host_input)
                                         .hint_text("192.168.1.50")
-                                        .font(FontId::monospace(12.0)),
+                                        .font(FontId::monospace(14.0))
+                                        .horizontal_align(Align::Center)
+                                        .vertical_align(Align::Center),
                                 );
 
                                 if !self.config.recent_hosts.is_empty() {
                                     egui::ComboBox::from_id_salt("recent_hosts_combo")
                                         .width(20.0)
-                                        .height(26.0)
+                                        .height(30.0)
                                         .selected_text("")
                                         .show_ui(ui, |ui| {
                                             for h in self.config.recent_hosts.clone() {
@@ -354,12 +356,16 @@ impl MarantzApp {
                                 ui.label(
                                     RichText::new(":")
                                         .monospace()
+                                        .size(14.0)
+                                        .strong()
                                         .color(self.palette.text_muted),
                                 );
                                 ui.add_sized(
-                                    [34.0, 26.0],
+                                    [44.0, 30.0],
                                     egui::TextEdit::singleline(&mut self.port_input)
-                                        .font(FontId::monospace(12.0)),
+                                        .font(FontId::monospace(14.0))
+                                        .horizontal_align(Align::Center)
+                                        .vertical_align(Align::Center),
                                 );
 
                                 if self.connected && !self.demo_mode {
@@ -1759,19 +1765,19 @@ impl MarantzApp {
             return;
         }
         let mut open = self.show_discovery;
-        egui::Window::new("LAN Receiver Discovery (SSDP / UPnP)")
+        egui::Window::new("Marantz LAN Discovery (mDNS & SSDP)")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(440.0)
+            .default_width(450.0)
             .show(ctx, |ui| {
                 if self.scanning_lan {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Scanning local network for Marantz M-CR510 via SSDP...");
+                        ui.label("Scanning local network for Marantz receivers via mDNS & SSDP...");
                     });
                 } else if self.discovered.is_empty() {
-                    ui.label("No UPnP/SSDP devices responded on this subnet.");
+                    ui.label("No Marantz devices found on this network.");
                     ui.label(
                         RichText::new("Verify Network Control is set to 'Always On' on your M-CR510 and Windows Firewall allows local UDP.")
                             .size(11.0)
@@ -1782,20 +1788,17 @@ impl MarantzApp {
                         self.palette.well_frame().show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
-                                    let title = if dev.is_marantz {
-                                        format!("{}  [MATCH]", dev.name)
-                                    } else {
-                                        dev.name.clone()
+                                    ui.label(
+                                        RichText::new(&dev.name)
+                                            .strong()
+                                            .color(self.palette.accent_brass),
+                                    );
+                                    let subtitle = match &dev.mdns_host {
+                                        Some(host) => format!("{} · {} · {}", dev.ip, host, dev.model),
+                                        None => format!("{} · {}", dev.ip, dev.model),
                                     };
                                     ui.label(
-                                        RichText::new(title).strong().color(if dev.is_marantz {
-                                            self.palette.accent_brass
-                                        } else {
-                                            self.palette.text_primary
-                                        }),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("{} · {}", dev.ip, dev.model))
+                                        RichText::new(subtitle)
                                             .monospace()
                                             .size(11.0)
                                             .color(self.palette.text_muted),
