@@ -71,3 +71,7 @@ cargo build --release
 ```
 
 The single executable is generated at `target\release\marantz-cr510.exe`.
+
+## License
+
+Licensed under the [MIT License](LICENSE).
