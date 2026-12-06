@@ -320,6 +320,21 @@ fn extract_attr(tag_head: &str, attr: &str) -> Option<String> {
 }
 
 pub fn unescape_xml(input: &str) -> String {
+    let mut current = input.to_string();
+    for _ in 0..3 {
+        if !current.contains('&') {
+            break;
+        }
+        let next = unescape_xml_once(&current);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    current
+}
+
+fn unescape_xml_once(input: &str) -> String {
     if !input.contains('&') {
         return input.to_string();
     }
@@ -338,6 +353,59 @@ pub fn unescape_xml(input: &str) -> String {
                 "gt" => Some('>'),
                 "quot" => Some('"'),
                 "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                "ndash" => Some('–'),
+                "mdash" => Some('—'),
+                "lsquo" => Some('‘'),
+                "rsquo" => Some('’'),
+                "ldquo" => Some('“'),
+                "rdquo" => Some('”'),
+                "hellip" => Some('…'),
+                "copy" => Some('©'),
+                "reg" => Some('®'),
+                "deg" => Some('°'),
+                "euro" => Some('€'),
+                "auml" => Some('ä'),
+                "Auml" => Some('Ä'),
+                "ouml" => Some('ö'),
+                "Ouml" => Some('Ö'),
+                "uuml" => Some('ü'),
+                "Uuml" => Some('Ü'),
+                "szlig" => Some('ß'),
+                "aacute" => Some('á'),
+                "Aacute" => Some('Á'),
+                "agrave" => Some('à'),
+                "Agrave" => Some('À'),
+                "acirc" => Some('â'),
+                "Acirc" => Some('Â'),
+                "eacute" => Some('é'),
+                "Eacute" => Some('É'),
+                "egrave" => Some('è'),
+                "Egrave" => Some('È'),
+                "ecirc" => Some('ê'),
+                "Ecirc" => Some('Ê'),
+                "iacute" => Some('í'),
+                "Iacute" => Some('Í'),
+                "igrave" => Some('ì'),
+                "Igrave" => Some('Ì'),
+                "icirc" => Some('î'),
+                "Icirc" => Some('Î'),
+                "oacute" => Some('ó'),
+                "Oacute" => Some('Ó'),
+                "ograve" => Some('ò'),
+                "Ograve" => Some('Ò'),
+                "ocirc" => Some('ô'),
+                "Ocirc" => Some('Ô'),
+                "uacute" => Some('ú'),
+                "Uacute" => Some('Ú'),
+                "ugrave" => Some('ù'),
+                "Ugrave" => Some('Ù'),
+                "ucirc" => Some('û'),
+                "Ucirc" => Some('Û'),
+                "ccedil" => Some('ç'),
+                "Ccedil" => Some('Ç'),
+                "ntilde" => Some('ñ'),
+                "Ntilde" => Some('Ñ'),
                 _ if entity.starts_with("#x") || entity.starts_with("#X") => {
                     u32::from_str_radix(&entity[2..], 16)
                         .ok()
@@ -414,10 +482,10 @@ mod tests {
 <value>0</value>
 <value>0</value>
 </chFlag>
-<szLine>
+        <szLine>
 <value>Now Playing</value>
 <value>Radio Paradise &amp; Friends</value>
-<value>Khruangbin - Texas Moon</value>
+<value>Artist - Knockin&amp;apos; on Heaven&amp;apos;s Door</value>
 <value>MP3 320kbps</value>
 <value></value>
 <value>02:14</value>
@@ -432,7 +500,7 @@ mod tests {
         assert_eq!(play.lines[1].text, "Radio Paradise & Friends");
         assert!(play.lines[1].is_cursor);
         assert!(play.lines[1].is_playable);
-        assert_eq!(play.lines[2].text, "Khruangbin - Texas Moon");
+        assert_eq!(play.lines[2].text, "Artist - Knockin' on Heaven's Door");
         assert_eq!(play.lines[5].text, "02:14");
     }
 
@@ -505,6 +573,18 @@ mod tests {
         assert_eq!(
             unescape_xml("Rock &amp; Roll &lt;FM&gt; &quot;1&quot; &apos;A&apos; &#65;&#x21;"),
             "Rock & Roll <FM> \"1\" 'A' A!"
+        );
+        assert_eq!(
+            unescape_xml("Artist - Knockin&amp;apos; on Heaven&amp;apos;s Door"),
+            "Artist - Knockin' on Heaven's Door"
+        );
+        assert_eq!(
+            unescape_xml("A &amp;amp; B &amp;quot;Live&amp;quot; &amp;#39;X&amp;#39;"),
+            "A & B \"Live\" 'X'"
+        );
+        assert_eq!(
+            unescape_xml("Gr&uuml;&szlig;e &auml;&ouml;&uuml; Caf&eacute;&nbsp;It&rsquo;s 20&deg; &euro;10 &copy;"),
+            "Grüße äöü Café It’s 20° €10 ©"
         );
     }
 }

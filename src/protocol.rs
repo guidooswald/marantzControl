@@ -743,7 +743,8 @@ impl ReceiverState {
             {
                 body = &body[3..];
             }
-            let name = body.trim();
+            let decoded_name = crate::http_api::unescape_xml(body.trim());
+            let name = decoded_name.trim();
             self.favorites[slot - 1] = if name.is_empty() {
                 None
             } else {
@@ -841,10 +842,11 @@ fn parse_nse_line(idx: usize, slice: &[u8]) -> NseLine {
         .position(|&b| b == 0)
         .unwrap_or(text_bytes.len());
     let raw_text = String::from_utf8_lossy(&text_bytes[..clean_len]);
+    let decoded = crate::http_api::unescape_xml(&raw_text);
     let text = if flag.is_some() {
-        raw_text.trim_end().to_string()
+        decoded.trim_end().to_string()
     } else {
-        raw_text.trim().to_string()
+        decoded.trim().to_string()
     };
 
     if let Some(f) = flag {
@@ -1180,5 +1182,18 @@ mod tests {
         assert!(s.has_any_osd_text());
         assert_eq!(s.nse_lines[0].text, "Internet Radio");
         assert_eq!(s.nse_lines[1].text, "Station Alpha");
+    }
+
+    #[test]
+    fn decodes_xml_entities_in_nse_and_favorites() {
+        let mut s = ReceiverState::default();
+        let mut frame = Vec::from(&b"NSE1"[..]);
+        frame.push(0x0A);
+        frame.extend_from_slice(b"Artist - Rock &amp;apos;N&apos; Roll");
+        s.apply_raw_frame(&frame);
+        assert_eq!(s.nse_lines[1].text, "Artist - Rock 'N' Roll");
+
+        s.apply_raw_frame(b"FV02 00 Jazz &amp;amp; Soul &apos;FM&apos;");
+        assert_eq!(s.favorites[1].as_deref(), Some("Jazz & Soul 'FM'"));
     }
 }
