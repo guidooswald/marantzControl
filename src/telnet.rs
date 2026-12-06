@@ -29,17 +29,13 @@ pub enum ClientAction {
     Connect {
         host: String,
         port: u16,
-        auto_reconnect: bool,
     },
     Disconnect,
     StartDemo,
     SendCommand(String),
     SetVolumeCoalesced(u8),
     QueryAll,
-    UpdateConfig {
-        auto_reconnect: bool,
-        input_map: InputCodeMap,
-    },
+    UpdateInputMap(InputCodeMap),
 }
 
 #[derive(Debug, Clone)]
@@ -308,10 +304,6 @@ fn worker_loop(
 
     let mut conn: Option<WorkerConn> = None;
     let mut demo: Option<DemoSim> = None;
-    let mut desired_target: Option<(String, u16)> = None;
-    let mut auto_reconnect = true;
-    let mut reconnect_backoff_secs = 2u64;
-    let mut next_reconnect_at: Option<Instant> = None;
 
     let mut tx_queue: VecDeque<String> = VecDeque::new();
     let mut last_tx_at = Instant::now() - Duration::from_millis(100);
@@ -321,19 +313,11 @@ fn worker_loop(
         // 1. Drain pending UI actions
         while let Ok(action) = action_rx.try_recv() {
             match action {
-                ClientAction::Connect {
-                    host,
-                    port,
-                    auto_reconnect: ar,
-                } => {
-                    auto_reconnect = ar;
+                ClientAction::Connect { host, port } => {
                     demo = None;
                     let _ = event_tx.send(TelnetEvent::DemoMode(false));
                     conn = None;
                     tx_queue.clear();
-                    desired_target = Some((host.clone(), port));
-                    next_reconnect_at = None;
-                    reconnect_backoff_secs = 2;
 
                     emit_log(&event_tx, &egui_ctx, LogDirection::Sys, format!("Connecting to {host}:{port}..."));
                     match connect_tcp(&host, port) {
@@ -351,15 +335,10 @@ fn worker_loop(
                         Err(e) => {
                             let _ = event_tx.send(TelnetEvent::Disconnected(Some(e.clone())));
                             emit_log(&event_tx, &egui_ctx, LogDirection::Sys, format!("Connection failed: {e}"));
-                            if auto_reconnect {
-                                next_reconnect_at = Some(Instant::now() + Duration::from_secs(reconnect_backoff_secs));
-                            }
                         }
                     }
                 }
                 ClientAction::Disconnect => {
-                    desired_target = None;
-                    next_reconnect_at = None;
                     tx_queue.clear();
                     conn = None;
                     if demo.take().is_some() {
@@ -369,8 +348,6 @@ fn worker_loop(
                     emit_log(&event_tx, &egui_ctx, LogDirection::Sys, "Disconnected.");
                 }
                 ClientAction::StartDemo => {
-                    desired_target = None;
-                    next_reconnect_at = None;
                     conn = None;
                     tx_queue.clear();
                     let sim = DemoSim::new();
@@ -402,47 +379,13 @@ fn worker_loop(
                         tx_queue.push_back(cmd);
                     }
                 }
-                ClientAction::UpdateConfig {
-                    auto_reconnect: ar,
-                    input_map,
-                } => {
-                    auto_reconnect = ar;
+                ClientAction::UpdateInputMap(input_map) => {
                     state.input_map = input_map;
                 }
             }
         }
 
-        // 2. Auto-reconnect if needed
-        if conn.is_none()
-            && demo.is_none()
-            && auto_reconnect
-            && let (Some((host, port)), Some(when)) = (&desired_target, next_reconnect_at)
-            && Instant::now() >= when
-        {
-            emit_log(&event_tx, &egui_ctx, LogDirection::Sys, format!("Reconnecting to {host}:{port}..."));
-            match connect_tcp(host, *port) {
-                Ok(stream) => {
-                    conn = Some(WorkerConn {
-                        stream,
-                        rx_buf: Vec::with_capacity(1024),
-                    });
-                    reconnect_backoff_secs = 2;
-                    next_reconnect_at = None;
-                    let _ = event_tx.send(TelnetEvent::Connected(format!("{host}:{port}")));
-                    emit_log(&event_tx, &egui_ctx, LogDirection::Sys, "Reconnected.");
-                    for cmd in initial_query_commands() {
-                        tx_queue.push_back(cmd);
-                    }
-                }
-                Err(e) => {
-                    reconnect_backoff_secs = (reconnect_backoff_secs * 2).min(5);
-                    next_reconnect_at = Some(Instant::now() + Duration::from_secs(reconnect_backoff_secs));
-                    emit_log(&event_tx, &egui_ctx, LogDirection::Sys, format!("Reconnect failed: {e}"));
-                }
-            }
-        }
-
-        // 3. Process Demo simulator queue
+        // 2. Process Demo simulator queue
         if let Some(sim) = demo.as_mut() {
             let mut changed = false;
             while let Some(cmd) = tx_queue.pop_front() {
@@ -476,23 +419,17 @@ fn worker_loop(
                     emit_log(&event_tx, &egui_ctx, LogDirection::Sys, format!("Write error: {e}"));
                     conn = None;
                     let _ = event_tx.send(TelnetEvent::Disconnected(Some(e.to_string())));
-                    if auto_reconnect && desired_target.is_some() {
-                        next_reconnect_at = Some(Instant::now() + Duration::from_secs(reconnect_backoff_secs));
-                    }
                 }
             }
         }
 
-        // 5. Read incoming CR-delimited frames from TCP socket
+        // 3. Read incoming CR-delimited frames from TCP socket
         if let Some(c) = conn.as_mut() {
             match c.stream.read(&mut read_tmp) {
                 Ok(0) => {
                     emit_log(&event_tx, &egui_ctx, LogDirection::Sys, "Receiver closed Telnet connection.");
                     conn = None;
                     let _ = event_tx.send(TelnetEvent::Disconnected(Some("Remote closed connection".to_string())));
-                    if auto_reconnect && desired_target.is_some() {
-                        next_reconnect_at = Some(Instant::now() + Duration::from_secs(reconnect_backoff_secs));
-                    }
                 }
                 Ok(n) => {
                     c.rx_buf.extend_from_slice(&read_tmp[..n]);
@@ -520,9 +457,6 @@ fn worker_loop(
                     emit_log(&event_tx, &egui_ctx, LogDirection::Sys, format!("Read error: {e}"));
                     conn = None;
                     let _ = event_tx.send(TelnetEvent::Disconnected(Some(e.to_string())));
-                    if auto_reconnect && desired_target.is_some() {
-                        next_reconnect_at = Some(Instant::now() + Duration::from_secs(reconnect_backoff_secs));
-                    }
                 }
             }
         } else {

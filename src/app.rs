@@ -127,12 +127,6 @@ impl MarantzApp {
 
         if opts.demo {
             telnet.send(ClientAction::StartDemo);
-        } else if !host_input.trim().is_empty() {
-            telnet.send(ClientAction::Connect {
-                host: host_input.clone(),
-                port: config.port,
-                auto_reconnect: config.auto_reconnect,
-            });
         }
 
         let active_tab = opts
@@ -237,11 +231,7 @@ impl MarantzApp {
         self.config.push_recent_host(&host);
         self.config.save();
 
-        self.telnet.send(ClientAction::Connect {
-            host,
-            port,
-            auto_reconnect: self.config.auto_reconnect,
-        });
+        self.telnet.send(ClientAction::Connect { host, port });
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -1650,17 +1640,6 @@ impl MarantzApp {
         ui.add_space(6.0);
 
         self.palette.well_frame().show(ui, |ui| {
-            let mut changed = false;
-            if ui
-                .checkbox(
-                    &mut self.config.auto_reconnect,
-                    "Auto-reconnect if TCP socket drops",
-                )
-                .changed()
-            {
-                changed = true;
-            }
-            ui.add_space(4.0);
             let limit_txt = format!("VOL {}", self.config.volume_soft_limit);
             if let Some(new_limit) = unipolar_fader(
                 ui,
@@ -1673,14 +1652,7 @@ impl MarantzApp {
                 true,
             ) {
                 self.config.volume_soft_limit = new_limit;
-                changed = true;
-            }
-            if changed {
                 self.config.save();
-                self.telnet.send(ClientAction::UpdateConfig {
-                    auto_reconnect: self.config.auto_reconnect,
-                    input_map: self.config.input_overrides.clone(),
-                });
             }
         });
 
@@ -1752,10 +1724,8 @@ impl MarantzApp {
 
             if edited {
                 self.config.save();
-                self.telnet.send(ClientAction::UpdateConfig {
-                    auto_reconnect: self.config.auto_reconnect,
-                    input_map: self.config.input_overrides.clone(),
-                });
+                self.telnet
+                    .send(ClientAction::UpdateInputMap(self.config.input_overrides.clone()));
             }
         });
     }
