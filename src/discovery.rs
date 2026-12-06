@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+const MAX_UPNP_XML_BYTES: u64 = 65_536;
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredDevice {
@@ -59,6 +61,7 @@ struct MergedDevice {
     manufacturer: String,
     server: String,
     location: String,
+    sender_ip: Option<IpAddr>,
     mdns_host: Option<String>,
 }
 
@@ -177,6 +180,9 @@ fn discover_ssdp_entries() -> BTreeMap<String, MergedDevice> {
             let location = extract_header(&text, "LOCATION");
             let server = extract_header(&text, "SERVER");
             let entry = out.entry(ip).or_default();
+            if entry.sender_ip.is_none() {
+                entry.sender_ip = Some(addr.ip());
+            }
             if entry.location.is_empty() && !location.is_empty() {
                 entry.location = location;
             }
@@ -188,7 +194,8 @@ fn discover_ssdp_entries() -> BTreeMap<String, MergedDevice> {
 
     for entry in out.values_mut() {
         if !entry.location.is_empty()
-            && let Some((friendly, model, mfr)) = fetch_upnp_xml_info(&entry.location)
+            && let Some(sender_ip) = entry.sender_ip
+            && let Some((friendly, model, mfr)) = fetch_upnp_xml_info(&entry.location, sender_ip)
         {
             entry.name = friendly;
             entry.model = model;
@@ -297,7 +304,7 @@ fn parse_mdns_response(pkt: &[u8]) -> ParsedMdnsPacket {
     let arcount = u16::from_be_bytes([pkt[10], pkt[11]]) as usize;
 
     let mut offset = 12usize;
-    for _ in 0..qdcount {
+    for _ in 0..qdcount.min(32) {
         let Some((_, next)) = parse_dns_name(pkt, offset) else {
             return out;
         };
@@ -307,7 +314,7 @@ fn parse_mdns_response(pkt: &[u8]) -> ParsedMdnsPacket {
         offset = next + 4;
     }
 
-    let total_rrs = ancount + nscount + arcount;
+    let total_rrs = ancount.saturating_add(nscount).saturating_add(arcount).min(128);
     for _ in 0..total_rrs {
         let Some((rr_name, after_name)) = parse_dns_name(pkt, offset) else {
             break;
@@ -376,7 +383,7 @@ fn parse_dns_name(pkt: &[u8], start: usize) -> Option<(String, usize)> {
     let mut end_offset = None;
     let mut jumps = 0usize;
 
-    while pos < pkt.len() {
+    while pos < pkt.len() && labels.len() < 64 {
         let len = pkt[pos];
         if len == 0 {
             if end_offset.is_none() {
@@ -389,6 +396,9 @@ fn parse_dns_name(pkt: &[u8], start: usize) -> Option<(String, usize)> {
                 return None;
             }
             let ptr = (((len & 0x3F) as usize) << 8) | (pkt[pos + 1] as usize);
+            if ptr >= pkt.len() {
+                return None;
+            }
             if end_offset.is_none() {
                 end_offset = Some(pos + 2);
             }
@@ -420,20 +430,46 @@ fn extract_header(resp: &str, name: &str) -> String {
     String::new()
 }
 
-fn fetch_upnp_xml_info(url: &str) -> Option<(String, String, String)> {
-    let without_scheme = url.strip_prefix("http://")?;
+fn validate_upnp_location(url: &str, sender_ip: IpAddr) -> Option<(SocketAddr, String)> {
+    let without_scheme = url.trim().strip_prefix("http://")?;
     let (host_port, path) = match without_scheme.find('/') {
         Some(idx) => (&without_scheme[..idx], &without_scheme[idx..]),
         None => (without_scheme, "/"),
     };
+    if !path.starts_with('/')
+        || path
+            .chars()
+            .any(|ch| (ch as u32) < 0x20 || (ch as u32) == 0x7F || ch.is_ascii_whitespace())
+    {
+        return None;
+    }
     let addr: SocketAddr = host_port.parse().ok()?;
+    if addr.ip() != sender_ip {
+        return None;
+    }
+    match addr.ip() {
+        IpAddr::V4(v4)
+            if (v4.is_private() || v4.is_link_local())
+                && !v4.is_loopback()
+                && !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !v4.is_broadcast() =>
+        {
+            Some((addr, path.to_string()))
+        }
+        _ => None,
+    }
+}
+
+fn fetch_upnp_xml_info(url: &str, sender_ip: IpAddr) -> Option<(String, String, String)> {
+    let (addr, path) = validate_upnp_location(url, sender_ip)?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(750)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
-    let req = format!("GET {path} HTTP/1.0\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+    let req = format!("GET {path} HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).ok()?;
 
     let mut raw = Vec::new();
-    let _ = stream.read_to_end(&mut raw);
+    let _ = stream.take(MAX_UPNP_XML_BYTES).read_to_end(&mut raw);
     let body = String::from_utf8_lossy(&raw);
     let friendly = extract_xml_tag(&body, "friendlyName").unwrap_or_default();
     let model = extract_xml_tag(&body, "modelName").unwrap_or_default();
@@ -480,7 +516,7 @@ mod tests {
             "DS920+",
             "Synology",
             "Linux/3.10 UPnP/1.0",
-            "http://192.168.1.10:5000/desc.xml",
+            "http://192.0.2.20:5000/desc.xml",
             Some("DiskStation.local")
         ));
         assert!(!is_marantz_match(
@@ -494,10 +530,49 @@ mod tests {
     }
 
     #[test]
+    fn validates_upnp_location_against_ssrf_and_crlf() {
+        let lan_sender = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
+        let ok = validate_upnp_location("http://192.168.1.50:8080/description.xml", lan_sender);
+        assert_eq!(
+            ok.map(|(a, p)| (a.to_string(), p)),
+            Some(("192.168.1.50:8080".to_string(), "/description.xml".to_string()))
+        );
+
+        // Reject sender IP mismatch
+        assert!(validate_upnp_location("http://192.168.1.99:8080/description.xml", lan_sender).is_none());
+        // Reject loopback even if sender spoofed or matched
+        assert!(
+            validate_upnp_location(
+                "http://127.0.0.1:8080/description.xml",
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))
+            )
+            .is_none()
+        );
+        // Reject link-local metadata mismatch
+        assert!(validate_upnp_location("http://169.254.169.254:80/latest/meta-data", lan_sender).is_none());
+        // Reject public IPs
+        assert!(
+            validate_upnp_location(
+                "http://192.0.2.10:80/desc.xml",
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))
+            )
+            .is_none()
+        );
+        // Reject CRLF / whitespace injection in path
+        assert!(
+            validate_upnp_location(
+                "http://192.168.1.50:8080/desc.xml\r\nEvil: 1",
+                lan_sender
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn parses_mdns_a_and_srv_with_pointer_compression() {
         // Build a synthetic mDNS response with:
         // Answer 1: SRV for "0005CD3A1122@Marantz M-CR510._raop._tcp.local" -> "Marantz-M-CR510.local"
-        // Answer 2: A for pointer to "Marantz-M-CR510.local" -> 192.168.1.234
+        // Answer 2: A for pointer to "Marantz-M-CR510.local" -> 192.0.2.10
         let mut pkt = Vec::new();
         pkt.extend_from_slice(&0u16.to_be_bytes()); // ID
         pkt.extend_from_slice(&0x8400u16.to_be_bytes()); // Response + AA
@@ -535,12 +610,12 @@ mod tests {
         pkt.extend_from_slice(&1u16.to_be_bytes()); // IN
         pkt.extend_from_slice(&120u32.to_be_bytes()); // TTL
         pkt.extend_from_slice(&4u16.to_be_bytes()); // RDLENGTH = 4
-        pkt.extend_from_slice(&[192, 168, 1, 234]);
+        pkt.extend_from_slice(&[192, 0, 2, 10]);
 
         let parsed = parse_mdns_response(&pkt);
         assert_eq!(parsed.a_records.len(), 1);
         assert_eq!(parsed.a_records[0].0, "Marantz-M-CR510.local");
-        assert_eq!(parsed.a_records[0].1, Ipv4Addr::new(192, 168, 1, 234));
+        assert_eq!(parsed.a_records[0].1, Ipv4Addr::new(192, 0, 2, 10));
         assert_eq!(parsed.host_hints.len(), 1);
         assert_eq!(parsed.host_hints[0].0, "Marantz-M-CR510.local");
         assert_eq!(parsed.host_hints[0].1, "Marantz M-CR510");

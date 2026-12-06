@@ -30,6 +30,8 @@ impl Default for HttpOsdResult {
 
 pub fn http10_get(host: &str, path: &str) -> Result<(u16, String), String> {
     let clean_host = host.trim();
+    validate_http_token(clean_host, false)?;
+    validate_http_token(path, true)?;
     let req = format!(
         "GET {path} HTTP/1.0\r\nHost: {clean_host}\r\nConnection: close\r\n\r\n"
     );
@@ -38,6 +40,8 @@ pub fn http10_get(host: &str, path: &str) -> Result<(u16, String), String> {
 
 pub fn http10_post_xml(host: &str, path: &str, xml_body: &str) -> Result<(u16, String), String> {
     let clean_host = host.trim();
+    validate_http_token(clean_host, false)?;
+    validate_http_token(path, true)?;
     let body_bytes = xml_body.as_bytes();
     let hdr = format!(
         "POST {path} HTTP/1.0\r\nHost: {clean_host}\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -47,6 +51,25 @@ pub fn http10_post_xml(host: &str, path: &str, xml_body: &str) -> Result<(u16, S
     payload.extend_from_slice(hdr.as_bytes());
     payload.extend_from_slice(body_bytes);
     send_http10(clean_host, &payload)
+}
+
+fn validate_http_token(value: &str, allow_slash: bool) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("Empty HTTP host or path".to_string());
+    }
+    if allow_slash && !value.starts_with('/') {
+        return Err("HTTP path must start with '/'".to_string());
+    }
+    for ch in value.chars() {
+        let b = ch as u32;
+        if b < 0x20 || b == 0x7F || ch.is_ascii_whitespace() {
+            return Err("Invalid control or whitespace character in HTTP request".to_string());
+        }
+        if !allow_slash && (ch == '/' || ch == '\\') {
+            return Err("Invalid slash in HTTP host".to_string());
+        }
+    }
+    Ok(())
 }
 
 fn send_http10(host: &str, request: &[u8]) -> Result<(u16, String), String> {
@@ -177,16 +200,16 @@ pub fn parse_net_audio_status_xml(xml: &str) -> HttpOsdResult {
         .map(extract_value_tags)
         .unwrap_or_default();
 
-    for idx in 0..9 {
+    for (idx, line) in out.lines.iter_mut().enumerate() {
         let text = sz_lines
             .get(idx)
-            .map(|s| unescape_xml(s).trim().to_string())
+            .map(|s| decode_receiver_text(s).trim().to_string())
             .unwrap_or_default();
         let flag = flags
             .get(idx)
             .and_then(|f| f.trim().parse::<u32>().ok())
             .unwrap_or(0);
-        out.lines[idx] = NseLine {
+        *line = NseLine {
             text,
             is_cursor: (flag & 0x08) != 0,
             is_directory: (flag & 0x05) != 0,
@@ -201,7 +224,7 @@ pub fn parse_net_audio_status_xml(xml: &str) -> HttpOsdResult {
 pub fn parse_app_command_net_audio_xml(xml: &str) -> HttpOsdResult {
     let mut out = HttpOsdResult::default();
     let cmd_type = extract_simple_tag(xml, "type")
-        .map(|s| unescape_xml(&s).trim().to_ascii_lowercase())
+        .map(|s| decode_receiver_text(&s).trim().to_ascii_lowercase())
         .unwrap_or_default();
 
     if let Some(title) = extract_text_by_id(xml, "title") {
@@ -233,7 +256,7 @@ pub fn parse_app_command_net_audio_xml(xml: &str) -> HttpOsdResult {
     }
 
     out.play_status = extract_simple_tag(xml, "playstatus")
-        .map(|s| unescape_xml(&s).trim().to_string())
+        .map(|s| decode_receiver_text(&s).trim().to_string())
         .filter(|s| !s.is_empty());
 
     out.repeat = extract_simple_tag(xml, "repeat").and_then(|s| match s.trim().to_ascii_uppercase().as_str() {
@@ -299,7 +322,7 @@ fn extract_text_with_flag(xml: &str, id: &str) -> Option<(String, Option<String>
             let close_pos = content_start.find("</text>")?;
             let raw_text = &content_start[..close_pos];
             let flag = extract_attr(open_tag, "flag");
-            return Some((unescape_xml(raw_text).trim().to_string(), flag));
+            return Some((decode_receiver_text(raw_text).trim().to_string(), flag));
         }
         rest = &after[gt_pos + 1..];
     }
@@ -317,6 +340,94 @@ fn extract_attr(tag_head: &str, attr: &str) -> Option<String> {
         }
     }
     None
+}
+
+pub fn decode_receiver_text(input: &str) -> String {
+    let unescaped = unescape_xml(input);
+    repair_utf8_mojibake(&unescaped)
+}
+
+fn repair_utf8_mojibake(input: &str) -> String {
+    if input.is_ascii() {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut seg = String::new();
+    for ch in input.chars() {
+        if char_to_cp1252_byte(ch).is_some() {
+            seg.push(ch);
+        } else {
+            flush_mojibake_segment(&mut seg, &mut out);
+            out.push(ch);
+        }
+    }
+    flush_mojibake_segment(&mut seg, &mut out);
+    out
+}
+
+fn flush_mojibake_segment(seg: &mut String, out: &mut String) {
+    if seg.is_empty() {
+        return;
+    }
+    if !seg.is_ascii() {
+        let mut bytes = Vec::with_capacity(seg.len());
+        let mut all_mapped = true;
+        for ch in seg.chars() {
+            if let Some(b) = char_to_cp1252_byte(ch) {
+                bytes.push(b);
+            } else {
+                all_mapped = false;
+                break;
+            }
+        }
+        if all_mapped
+            && let Ok(decoded) = std::str::from_utf8(&bytes)
+            && decoded.chars().count() < seg.chars().count()
+        {
+            out.push_str(decoded);
+            seg.clear();
+            return;
+        }
+    }
+    out.push_str(seg);
+    seg.clear();
+}
+
+fn char_to_cp1252_byte(ch: char) -> Option<u8> {
+    let code = ch as u32;
+    if code <= 0xFF {
+        return Some(code as u8);
+    }
+    match ch {
+        '€' => Some(0x80),
+        '‚' => Some(0x82),
+        'ƒ' => Some(0x83),
+        '„' => Some(0x84),
+        '…' => Some(0x85),
+        '†' => Some(0x86),
+        '‡' => Some(0x87),
+        'ˆ' => Some(0x88),
+        '‰' => Some(0x89),
+        'Š' => Some(0x8A),
+        '‹' => Some(0x8B),
+        'Œ' => Some(0x8C),
+        'Ž' => Some(0x8E),
+        '‘' => Some(0x91),
+        '’' => Some(0x92),
+        '“' => Some(0x93),
+        '”' => Some(0x94),
+        '•' => Some(0x95),
+        '–' => Some(0x96),
+        '—' => Some(0x97),
+        '˜' => Some(0x98),
+        '™' => Some(0x99),
+        'š' => Some(0x9A),
+        '›' => Some(0x9B),
+        'œ' => Some(0x9C),
+        'ž' => Some(0x9E),
+        'Ÿ' => Some(0x9F),
+        _ => None,
+    }
 }
 
 pub fn unescape_xml(input: &str) -> String {
@@ -586,5 +697,29 @@ mod tests {
             unescape_xml("Gr&uuml;&szlig;e &auml;&ouml;&uuml; Caf&eacute;&nbsp;It&rsquo;s 20&deg; &euro;10 &copy;"),
             "Grüße äöü Café It’s 20° €10 ©"
         );
+    }
+
+    #[test]
+    fn repairs_utf8_mojibake_and_rejects_http_crlf_injection() {
+        assert_eq!(
+            decode_receiver_text("C\u{00C3}\u{00A9}lina Ramsauer - Le grand 8"),
+            "Célina Ramsauer - Le grand 8"
+        );
+        assert_eq!(
+            decode_receiver_text("Gr\u{00C3}\u{00BC}\u{00C3}\u{009F}e &amp;apos;Live&amp;apos;"),
+            "Grüße 'Live'"
+        );
+        assert_eq!(
+            decode_receiver_text("It\u{00E2}\u{20AC}\u{2122}s Live"),
+            "It’s Live"
+        );
+        assert_eq!(
+            decode_receiver_text("Grüße äöü Café It’s €10"),
+            "Grüße äöü Café It’s €10"
+        );
+
+        assert!(http10_get("192.0.2.1\r\nX-Injected: 1", "/test").is_err());
+        assert!(http10_get("192.0.2.1", "/test\r\nEvil: 1").is_err());
+        assert!(http10_get("192.0.2.1", "no-leading-slash").is_err());
     }
 }

@@ -107,7 +107,7 @@ fn render_icon_bmp(size: u32) -> Vec<u8> {
     buf.extend_from_slice(&1u16.to_le_bytes()); // planes
     buf.extend_from_slice(&32u16.to_le_bytes()); // bpp
     buf.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
-    buf.extend_from_slice(&((size * size * 4) as u32).to_le_bytes());
+    buf.extend_from_slice(&(size * size * 4).to_le_bytes());
     buf.extend_from_slice(&0i32.to_le_bytes());
     buf.extend_from_slice(&0i32.to_le_bytes());
     buf.extend_from_slice(&0u32.to_le_bytes());
@@ -193,7 +193,7 @@ fn render_icon_bmp(size: u32) -> Vec<u8> {
     }
 
     // AND mask (1 bit per pixel, rows padded to 4-byte boundary)
-    let row_bytes = ((size + 31) / 32) * 4;
+    let row_bytes = size.div_ceil(32) * 4;
     buf.resize(buf.len() + (row_bytes * size) as usize, 0);
     buf
 }

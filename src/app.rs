@@ -122,8 +122,10 @@ impl MarantzApp {
         let host_input = config.host.clone();
         let port_input = config.port.to_string();
 
-        let mut state = ReceiverState::default();
-        state.input_map = config.input_overrides.clone();
+        let state = ReceiverState {
+            input_map: config.input_overrides.clone(),
+            ..Default::default()
+        };
 
         if opts.demo {
             telnet.send(ClientAction::StartDemo);
@@ -1951,10 +1953,17 @@ impl eframe::App for MarantzApp {
 
 fn save_color_image_bmp(path: &str, image: &egui::ColorImage) -> std::io::Result<()> {
     use std::io::Write;
-    let w = image.width() as u32;
-    let h = image.height() as u32;
-    let pixel_bytes = w * h * 4;
-    let file_size = 54 + pixel_bytes;
+    let w = u32::try_from(image.width())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "image width overflow"))?;
+    let h = u32::try_from(image.height())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "image height overflow"))?;
+    let pixel_bytes = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "image byte size overflow"))?;
+    let file_size = 54u32
+        .checked_add(pixel_bytes)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bmp file size overflow"))?;
 
     let mut out = Vec::with_capacity(file_size as usize);
     out.extend_from_slice(b"BM");

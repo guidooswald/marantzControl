@@ -11,6 +11,8 @@ use crate::protocol::{
     format_volume_command, initial_query_commands,
 };
 
+const MAX_TELNET_RX_BUF: usize = 65_536;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogDirection {
     Tx,
@@ -113,8 +115,8 @@ impl DemoSim {
         state.sleep_minutes = None;
         state.clock_display = Some("15:35".to_string());
         let demo_presets = [
-            "Radio Swiss Pop",
-            "Radio Swiss Jazz",
+            "Classic FM London",
+            "Jazz FM London",
             "BBC Radio 6 Music",
             "FIP Paris",
             "Radio Paradise FLAC",
@@ -183,7 +185,7 @@ impl DemoSim {
                 "04 · BBC Radio 6 Music",
                 "05 · FIP Paris",
                 "06 · SomaFM Groove Salad",
-                "07 · Radio Swiss Jazz",
+                "07 · Jazz FM London",
                 "08 · KEXP 90.3",
             ],
         };
@@ -276,8 +278,8 @@ impl DemoSim {
                 responses.push(b"CLK1535".to_vec());
             }
             "FV ?" => {
-                for idx in 0..50 {
-                    if let Some(name) = &state.favorites[idx] {
+                for (idx, fav) in state.favorites.iter().enumerate() {
+                    if let Some(name) = fav {
                         responses.push(format!("FV{:02} 00 {name}", idx + 1).into_bytes());
                     } else {
                         responses.push(format!("FV{:02}", idx + 1).into_bytes());
@@ -367,8 +369,10 @@ fn worker_loop(
     egui_ctx: eframe::egui::Context,
     initial_map: InputCodeMap,
 ) {
-    let mut state = ReceiverState::default();
-    state.input_map = initial_map;
+    let mut state = ReceiverState {
+        input_map: initial_map,
+        ..Default::default()
+    };
 
     let mut conn: Option<WorkerConn> = None;
     let mut connected_host: Option<String> = None;
@@ -442,9 +446,16 @@ fn worker_loop(
                     emit_log(&event_tx, &egui_ctx, LogDirection::Sys, "Demo simulator active (no hardware required).");
                 }
                 ClientAction::SendCommand(cmd) => {
-                    let clean = cmd.trim().to_string();
-                    if !clean.is_empty() {
-                        tx_queue.push_back(clean);
+                    let clean = cmd.trim();
+                    if clean.contains(['\r', '\n']) {
+                        emit_log(
+                            &event_tx,
+                            &egui_ctx,
+                            LogDirection::Sys,
+                            "Rejected multi-line Telnet command.",
+                        );
+                    } else if !clean.is_empty() {
+                        tx_queue.push_back(clean.to_string());
                     }
                 }
                 ClientAction::SetVolumeCoalesced(vol) => {
@@ -632,25 +643,40 @@ fn worker_loop(
                 }
                 Ok(n) => {
                     c.rx_buf.extend_from_slice(&read_tmp[..n]);
-                    let mut state_changed = false;
-                    while let Some(pos) = c.rx_buf.iter().position(|&b| b == b'\r') {
-                        let frame: Vec<u8> = c.rx_buf.drain(..=pos).collect();
-                        let trimmed_len = frame.len().saturating_sub(1);
-                        let payload = &frame[..trimmed_len];
-                        if !payload.is_empty() {
-                            if !(http_osd_active && is_blank_nse_or_nsa_frame(payload)) {
-                                state.apply_raw_frame(payload);
-                                state_changed = true;
-                            }
-                            let printable = format_rx_for_log(payload);
-                            if !printable.is_empty() {
-                                emit_log(&event_tx, &egui_ctx, LogDirection::Rx, printable);
+                    if c.rx_buf.len() > MAX_TELNET_RX_BUF {
+                        emit_log(
+                            &event_tx,
+                            &egui_ctx,
+                            LogDirection::Sys,
+                            "Telnet RX buffer limit exceeded; disconnecting.",
+                        );
+                        conn = None;
+                        connected_host = None;
+                        http_osd_active = false;
+                        let _ = event_tx.send(TelnetEvent::Disconnected(Some(
+                            "Telnet RX buffer limit exceeded".to_string(),
+                        )));
+                    } else {
+                        let mut state_changed = false;
+                        while let Some(pos) = c.rx_buf.iter().position(|&b| b == b'\r') {
+                            let frame: Vec<u8> = c.rx_buf.drain(..=pos).collect();
+                            let trimmed_len = frame.len().saturating_sub(1);
+                            let payload = &frame[..trimmed_len];
+                            if !payload.is_empty() {
+                                if !(http_osd_active && is_blank_nse_or_nsa_frame(payload)) {
+                                    state.apply_raw_frame(payload);
+                                    state_changed = true;
+                                }
+                                let printable = format_rx_for_log(payload);
+                                if !printable.is_empty() {
+                                    emit_log(&event_tx, &egui_ctx, LogDirection::Rx, printable);
+                                }
                             }
                         }
-                    }
-                    if state_changed {
-                        let _ = event_tx.send(TelnetEvent::StateUpdated(Box::new(state.clone())));
-                        egui_ctx.request_repaint();
+                        if state_changed {
+                            let _ = event_tx.send(TelnetEvent::StateUpdated(Box::new(state.clone())));
+                            egui_ctx.request_repaint();
+                        }
                     }
                 }
                 Err(ref e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {}

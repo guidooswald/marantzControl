@@ -80,7 +80,12 @@ impl InputSource {
             InputSource::Favorites => &map.favorites,
             InputSource::Other(s) => s,
         };
-        format!("SI{}", code.trim())
+        let clean: String = code
+            .trim()
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n')
+            .collect();
+        format!("SI{clean}")
     }
 
     pub fn from_wire_code(raw: &str, map: &InputCodeMap) -> Self {
@@ -727,7 +732,7 @@ impl ReceiverState {
             _ => {}
         }
 
-        // Favorites list responses: e.g. "FV01 00 Radio Swiss Pop" or "FV18"
+        // Favorites list responses: e.g. "FV01 00 Classic FM" or "FV18"
         if let Some(rest) = msg.strip_prefix("FV")
             && rest.len() >= 2
             && rest.as_bytes()[0].is_ascii_digit()
@@ -743,7 +748,7 @@ impl ReceiverState {
             {
                 body = &body[3..];
             }
-            let decoded_name = crate::http_api::unescape_xml(body.trim());
+            let decoded_name = crate::http_api::decode_receiver_text(body.trim());
             let name = decoded_name.trim();
             self.favorites[slot - 1] = if name.is_empty() {
                 None
@@ -830,8 +835,6 @@ fn parse_nse_line(idx: usize, slice: &[u8]) -> NseLine {
     // Format: "NSE"/"NSA" + digit + [optional binary flag byte < 0x20] + UTF-8 text + optional \0 padding
     let (flag, text_bytes) = if slice.len() > 4 && slice[4] < 0x20 {
         (Some(slice[4]), &slice[5..])
-    } else if slice.len() > 4 {
-        (None, &slice[4..])
     } else {
         (None, &slice[4..])
     };
@@ -842,7 +845,7 @@ fn parse_nse_line(idx: usize, slice: &[u8]) -> NseLine {
         .position(|&b| b == 0)
         .unwrap_or(text_bytes.len());
     let raw_text = String::from_utf8_lossy(&text_bytes[..clean_len]);
-    let decoded = crate::http_api::unescape_xml(&raw_text);
+    let decoded = crate::http_api::decode_receiver_text(&raw_text);
     let text = if flag.is_some() {
         decoded.trim_end().to_string()
     } else {
@@ -958,7 +961,6 @@ pub fn initial_query_commands() -> Vec<String> {
         "DIM ?".to_string(),
         "SLP ?".to_string(),
         "TO?".to_string(),
-        "CLK?".to_string(),
         "FV ?".to_string(),
     ]
 }
@@ -1119,11 +1121,11 @@ mod tests {
     #[test]
     fn parses_real_mcr510_favorites_nse_sleep_to_clk() {
         let mut s = ReceiverState::default();
-        s.apply_raw_frame(b"FV01 00 Radio Swiss Pop");
-        s.apply_raw_frame(b"FV06 00 SRF 1 103.0 FM L");
+        s.apply_raw_frame(b"FV01 00 Classic FM");
+        s.apply_raw_frame(b"FV06 00 Jazz FM 102.2");
         s.apply_raw_frame(b"FV18");
-        assert_eq!(s.favorites[0].as_deref(), Some("Radio Swiss Pop"));
-        assert_eq!(s.favorites[5].as_deref(), Some("SRF 1 103.0 FM L"));
+        assert_eq!(s.favorites[0].as_deref(), Some("Classic FM"));
+        assert_eq!(s.favorites[5].as_deref(), Some("Jazz FM 102.2"));
         assert_eq!(s.favorites[17], None);
 
         s.apply_raw_frame(b"NSE0Now Playing");

@@ -77,6 +77,10 @@ cargo build --release
 
 The single executable is generated at `target\release\marantz-cr510.exe`.
 
+## Security
+
+The Marantz M-CR510 exposes cleartext Telnet (port 23) and HTTP (port 80) control without authentication, so use this app only on a trusted private home LAN. See [`SECURITY.md`](SECURITY.md) for the full security policy and audit report.
+
 ## License
 
 Licensed under the [MIT License](LICENSE).
