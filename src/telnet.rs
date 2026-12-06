@@ -619,6 +619,10 @@ fn format_rx_for_log(payload: &[u8]) -> String {
 
 fn is_fv_recall_cmd(cmd: &str) -> bool {
     let c = cmd.trim();
+    if let Some(rest) = c.strip_prefix("FV ") {
+        let r = rest.trim();
+        return r.len() == 2 && r.as_bytes()[0].is_ascii_digit() && r.as_bytes()[1].is_ascii_digit();
+    }
     c.len() == 4
         && c.starts_with("FV")
         && c.as_bytes()[2].is_ascii_digit()

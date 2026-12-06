@@ -837,7 +837,7 @@ fn parse_nse_line(idx: usize, slice: &[u8]) -> NseLine {
     if let Some(f) = flag {
         NseLine {
             text,
-            is_cursor: (f & 0x10) != 0,
+            is_cursor: (f & 0x18) != 0,
             is_playable: (f & 0x02) != 0,
             is_directory: (f & 0x01) != 0,
             has_picture: (f & 0x80) != 0,
@@ -917,7 +917,7 @@ pub fn format_sleep_command(minutes: Option<u16>) -> String {
 }
 
 pub fn format_favorite_recall(slot: u8) -> String {
-    format!("FV{:02}", slot.clamp(1, 50))
+    format!("FV {:02}", slot.clamp(1, 50))
 }
 
 pub fn format_favorite_store(slot: u8) -> String {
@@ -1085,7 +1085,7 @@ mod tests {
         assert_eq!(format_balance_command(0), "PSBAL 50");
         assert_eq!(format_sleep_command(Some(30)), "SLP030");
         assert_eq!(format_sleep_command(None), "SLPOFF");
-        assert_eq!(format_favorite_recall(7), "FV07");
+        assert_eq!(format_favorite_recall(7), "FV 07");
         assert_eq!(format_favorite_store(12), "FVMEM 12");
         assert_eq!(format_favorite_delete(3), "FVDEL 03");
 
@@ -1117,6 +1117,12 @@ mod tests {
         assert_eq!(s.nse_lines[0].text, "Now Playing");
         assert_eq!(s.nse_lines[1].text, "");
         assert_eq!(s.nse_lines[5].text, "000:00       0%");
+
+        // BridgeCo M-CR510 cursor bit 0x08 (0x0A = 0x08 | 0x02)
+        s.apply_raw_frame(b"NSE1\x0ASearch by Keyword");
+        assert_eq!(s.nse_lines[1].text, "Search by Keyword");
+        assert!(s.nse_lines[1].is_cursor);
+        assert!(s.nse_lines[1].is_playable);
 
         s.apply_raw_frame(b"NSA0Internet Radio                                                                                  ");
         assert_eq!(s.nse_lines[0].text, "Internet Radio");
