@@ -485,6 +485,7 @@ pub struct ReceiverState {
     pub repeat: RepeatMode,
     pub shuffle: ShuffleMode,
     pub nse_lines: [NseLine; 9],
+    pub favorites: Vec<Option<String>>,
     pub timer_once: TimerSchedule,
     pub timer_every: TimerSchedule,
     pub clock_display: Option<String>,
@@ -512,6 +513,7 @@ impl Default for ReceiverState {
             repeat: RepeatMode::Off,
             shuffle: ShuffleMode::Off,
             nse_lines: std::array::from_fn(|_| NseLine::default()),
+            favorites: vec![None; 50],
             timer_once: TimerSchedule::default(),
             timer_every: TimerSchedule::default(),
             clock_display: None,
@@ -537,12 +539,15 @@ impl ReceiverState {
             return;
         }
 
-        // Handle binary NSE0..NSE8 before lossy string conversion
-        if slice.len() >= 4 && &slice[0..3] == b"NSE" && slice[3].is_ascii_digit() {
+        // Handle binary/text NSE0..NSE8 and NSA0..NSA8 before lossy string conversion
+        if slice.len() >= 4
+            && (&slice[0..3] == b"NSE" || &slice[0..3] == b"NSA")
+            && slice[3].is_ascii_digit()
+        {
             let idx = (slice[3] - b'0') as usize;
             if idx <= 8 {
                 let line = parse_nse_line(idx, slice);
-                self.last_raw_rx = format!("NSE{}: {}", idx, line.text);
+                self.last_raw_rx = format!("{}{}: {}", String::from_utf8_lossy(&slice[0..3]), idx, line.text);
                 self.nse_lines[idx] = line;
                 return;
             }
@@ -673,7 +678,7 @@ impl ReceiverState {
         }
 
         // Sleep Timer
-        if msg == "SLPOFF" {
+        if msg == "SLPOFF" || msg == "SLP OFF" {
             self.sleep_minutes = None;
             return;
         }
@@ -709,7 +714,32 @@ impl ReceiverState {
             _ => {}
         }
 
-        // Timers: TOON/TOOFF, TEON/TEOFF, TSONCE ..., TSEVERY ...
+        // Favorites list responses: e.g. "FV01 00 Radio Swiss Pop" or "FV18"
+        if let Some(rest) = msg.strip_prefix("FV")
+            && rest.len() >= 2
+            && rest.as_bytes()[0].is_ascii_digit()
+            && rest.as_bytes()[1].is_ascii_digit()
+            && let Ok(slot) = rest[0..2].parse::<usize>()
+            && (1..=50).contains(&slot)
+        {
+            let mut body = rest[2..].trim_start();
+            if body.len() >= 3
+                && body.as_bytes()[0].is_ascii_digit()
+                && body.as_bytes()[1].is_ascii_digit()
+                && body.as_bytes()[2] == b' '
+            {
+                body = &body[3..];
+            }
+            let name = body.trim();
+            self.favorites[slot - 1] = if name.is_empty() {
+                None
+            } else {
+                Some(name.to_string())
+            };
+            return;
+        }
+
+        // Timers: TOON/TOOFF (and "TOOFF OFF"), TEON/TEOFF, TSONCE ..., TSEVERY ...
         match msg.as_str() {
             "TOON" => {
                 self.timer_once.enabled = true;
@@ -729,6 +759,20 @@ impl ReceiverState {
             }
             _ => {}
         }
+        if msg.starts_with("TOON ") || msg.starts_with("TOOFF ") {
+            let mut parts = msg.split_whitespace();
+            if let Some(first) = parts.next() {
+                self.timer_once.enabled = first == "TOON";
+            }
+            if let Some(second) = parts.next() {
+                if second == "ON" {
+                    self.timer_every.enabled = true;
+                } else if second == "OFF" {
+                    self.timer_every.enabled = false;
+                }
+            }
+            return;
+        }
 
         if let Some(rest) = msg.strip_prefix("TSONCE ") {
             parse_timer_payload(rest, &mut self.timer_once);
@@ -739,10 +783,12 @@ impl ReceiverState {
             return;
         }
 
-        // Clock response (if returned by CLK?)
+        // Clock response (e.g. CLK1635)
         if let Some(rest) = msg.strip_prefix("CLK") {
             let trimmed = rest.trim();
-            if !trimmed.is_empty() && trimmed != "?" {
+            if trimmed.len() == 4 && trimmed.chars().all(|c| c.is_ascii_digit()) {
+                self.clock_display = Some(format!("{}:{}", &trimmed[0..2], &trimmed[2..4]));
+            } else if !trimmed.is_empty() && trimmed != "?" {
                 self.clock_display = Some(trimmed.to_string());
             }
         }
@@ -767,24 +813,26 @@ fn parse_volume_token(token: &str) -> Option<f32> {
 }
 
 fn parse_nse_line(idx: usize, slice: &[u8]) -> NseLine {
-    // Format: "NSE" + digit + [flag byte for NSE1..NSE8] + UTF-8 text + optional \0 padding
-    let (flag, text_bytes) = if idx >= 1 && slice.len() > 4 {
-        (Some(slice[4]), &slice[5..])
-    } else if idx == 0 && slice.len() > 4 && slice[4] < 0x20 {
+    // Format: "NSE"/"NSA" + digit + [optional binary flag byte < 0x20] + UTF-8 text + optional \0 padding
+    let (flag, text_bytes) = if slice.len() > 4 && slice[4] < 0x20 {
         (Some(slice[4]), &slice[5..])
     } else if slice.len() > 4 {
         (None, &slice[4..])
     } else {
         (None, &slice[4..])
     };
+    let _ = idx;
 
     let clean_len = text_bytes
         .iter()
         .position(|&b| b == 0)
         .unwrap_or(text_bytes.len());
-    let text = String::from_utf8_lossy(&text_bytes[..clean_len])
-        .trim_end()
-        .to_string();
+    let raw_text = String::from_utf8_lossy(&text_bytes[..clean_len]);
+    let text = if flag.is_some() {
+        raw_text.trim_end().to_string()
+    } else {
+        raw_text.trim().to_string()
+    };
 
     if let Some(f) = flag {
         NseLine {
@@ -869,11 +917,15 @@ pub fn format_sleep_command(minutes: Option<u16>) -> String {
 }
 
 pub fn format_favorite_recall(slot: u8) -> String {
-    format!("FV {:02}", slot.clamp(1, 50))
+    format!("FV{:02}", slot.clamp(1, 50))
 }
 
 pub fn format_favorite_store(slot: u8) -> String {
     format!("FVMEM {:02}", slot.clamp(1, 50))
+}
+
+pub fn format_favorite_delete(slot: u8) -> String {
+    format!("FVDEL {:02}", slot.clamp(1, 50))
 }
 
 pub fn initial_query_commands() -> Vec<String> {
@@ -882,17 +934,17 @@ pub fn initial_query_commands() -> Vec<String> {
         "MV?".to_string(),
         "MU?".to_string(),
         "SI?".to_string(),
+        "NSE".to_string(),
         "PSSDI ?".to_string(),
         "PSSDB ?".to_string(),
         "PSBAS ?".to_string(),
         "PSTRE ?".to_string(),
         "PSBAL ?".to_string(),
-        "PSSP ?".to_string(),
         "DIM ?".to_string(),
         "SLP ?".to_string(),
         "TO?".to_string(),
-        "TE?".to_string(),
-        "NSE".to_string(),
+        "CLK?".to_string(),
+        "FV ?".to_string(),
     ]
 }
 
@@ -1033,8 +1085,9 @@ mod tests {
         assert_eq!(format_balance_command(0), "PSBAL 50");
         assert_eq!(format_sleep_command(Some(30)), "SLP030");
         assert_eq!(format_sleep_command(None), "SLPOFF");
-        assert_eq!(format_favorite_recall(7), "FV 07");
+        assert_eq!(format_favorite_recall(7), "FV07");
         assert_eq!(format_favorite_store(12), "FVMEM 12");
+        assert_eq!(format_favorite_delete(3), "FVDEL 03");
 
         let t = TimerSchedule {
             enabled: true,
@@ -1046,5 +1099,40 @@ mod tests {
             preset: 4,
         };
         assert_eq!(t.format_command("TSEVERY"), "TSEVERY P0715-P0800 FV04");
+    }
+
+    #[test]
+    fn parses_real_mcr510_favorites_nse_sleep_to_clk() {
+        let mut s = ReceiverState::default();
+        s.apply_raw_frame(b"FV01 00 Radio Swiss Pop");
+        s.apply_raw_frame(b"FV06 00 SRF 1 103.0 FM L");
+        s.apply_raw_frame(b"FV18");
+        assert_eq!(s.favorites[0].as_deref(), Some("Radio Swiss Pop"));
+        assert_eq!(s.favorites[5].as_deref(), Some("SRF 1 103.0 FM L"));
+        assert_eq!(s.favorites[17], None);
+
+        s.apply_raw_frame(b"NSE0Now Playing");
+        s.apply_raw_frame(b"NSE1 ");
+        s.apply_raw_frame(b"NSE5   000:00       0%");
+        assert_eq!(s.nse_lines[0].text, "Now Playing");
+        assert_eq!(s.nse_lines[1].text, "");
+        assert_eq!(s.nse_lines[5].text, "000:00       0%");
+
+        s.apply_raw_frame(b"NSA0Internet Radio                                                                                  ");
+        assert_eq!(s.nse_lines[0].text, "Internet Radio");
+
+        s.apply_raw_frame(b"SLP030");
+        assert_eq!(s.sleep_minutes, Some(30));
+        s.apply_raw_frame(b"SLP OFF");
+        assert_eq!(s.sleep_minutes, None);
+
+        s.apply_raw_frame(b"TOON OFF");
+        assert!(s.timer_once.enabled);
+        assert!(!s.timer_every.enabled);
+        s.apply_raw_frame(b"TOOFF OFF");
+        assert!(!s.timer_once.enabled);
+
+        s.apply_raw_frame(b"CLK1635");
+        assert_eq!(s.clock_display.as_deref(), Some("16:35"));
     }
 }

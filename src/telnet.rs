@@ -108,6 +108,20 @@ impl DemoSim {
         state.dimmer = Some(crate::protocol::DimmerMode::Bright);
         state.illumination = Some(crate::protocol::IlluminationColor::White);
         state.sleep_minutes = None;
+        state.clock_display = Some("15:35".to_string());
+        let demo_presets = [
+            "Radio Swiss Pop",
+            "Radio Swiss Jazz",
+            "BBC Radio 6 Music",
+            "FIP Paris",
+            "Radio Paradise FLAC",
+            "SomaFM Groove Salad",
+            "KEXP 90.3 FM",
+            "Jazz24 Seattle",
+        ];
+        for (idx, station) in demo_presets.iter().enumerate() {
+            state.favorites[idx] = Some((*station).to_string());
+        }
         Self::populate_nse(state, 1);
     }
 
@@ -252,8 +266,31 @@ impl DemoSim {
             "NS9H" | "NS9I" | "NS9J" | "NS9K" | "NS9M" => {
                 responses.push(c.as_bytes().to_vec());
             }
-            "NSE" => {
+            "NSE" | "NSA" => {
                 Self::populate_nse(state, self.cursor_idx);
+            }
+            "CLK?" => {
+                responses.push(b"CLK1535".to_vec());
+            }
+            "FV ?" => {
+                for idx in 0..50 {
+                    if let Some(name) = &state.favorites[idx] {
+                        responses.push(format!("FV{:02} 00 {name}", idx + 1).into_bytes());
+                    } else {
+                        responses.push(format!("FV{:02}", idx + 1).into_bytes());
+                    }
+                }
+            }
+            "FV MEM" => {
+                if let Some(empty_idx) = state.favorites.iter().position(|f| f.is_none()) {
+                    let station = if !state.nse_lines[1].text.is_empty() {
+                        state.nse_lines[1].text.clone()
+                    } else {
+                        "Saved Station".to_string()
+                    };
+                    let msg = format!("FV{:02} 00 {station}", empty_idx + 1);
+                    responses.push(msg.into_bytes());
+                }
             }
             _ if c.starts_with("MV") && c[2..].chars().all(|ch| ch.is_ascii_digit()) => {
                 responses.push(c.as_bytes().to_vec());
@@ -278,10 +315,38 @@ impl DemoSim {
                     responses.push(c.as_bytes().to_vec());
                 }
             }
-            _ if c.starts_with("FV ") => {
-                let slot = c[3..].trim();
-                responses.push(b"SIFAVORITES".to_vec());
-                responses.push(format!("NSE0Favorites · Preset {slot}").into_bytes());
+            _ if c.starts_with("FVMEM ") => {
+                if let Ok(slot) = c[6..].trim().parse::<usize>()
+                    && (1..=50).contains(&slot)
+                {
+                    let station = if !state.nse_lines[1].text.is_empty() {
+                        state.nse_lines[1].text.clone()
+                    } else {
+                        format!("Saved Preset {slot:02}")
+                    };
+                    responses.push(format!("FV{slot:02} 00 {station}").into_bytes());
+                }
+            }
+            _ if c.starts_with("FVDEL ") => {
+                if let Ok(slot) = c[6..].trim().parse::<usize>()
+                    && (1..=50).contains(&slot)
+                {
+                    responses.push(format!("FV{slot:02}").into_bytes());
+                }
+            }
+            _ if (c.starts_with("FV ") || (c.starts_with("FV") && c.len() == 4 && c[2..].chars().all(|ch| ch.is_ascii_digit()))) => {
+                let slot_str = if let Some(s) = c.strip_prefix("FV ") { s.trim() } else { &c[2..] };
+                if let Ok(slot) = slot_str.parse::<usize>()
+                    && (1..=50).contains(&slot)
+                {
+                    let station = state.favorites[slot - 1]
+                        .clone()
+                        .unwrap_or_else(|| format!("Preset {slot:02}"));
+                    responses.push(b"SIIRADIO".to_vec());
+                    responses.push(b"NSE0Now Playing".to_vec());
+                    responses.push(format!("NSE1\x12{station}").into_bytes());
+                    responses.push(format!("NSE2\x02Favorite #{slot:02} · Internet Radio").into_bytes());
+                }
             }
             _ => {}
         }
@@ -307,6 +372,8 @@ fn worker_loop(
 
     let mut tx_queue: VecDeque<String> = VecDeque::new();
     let mut last_tx_at = Instant::now() - Duration::from_millis(100);
+    let mut pending_osd_refreshes: Vec<Instant> = Vec::new();
+    let mut last_osd_poll = Instant::now();
     let mut read_tmp = [0u8; 2048];
 
     loop {
@@ -403,6 +470,41 @@ fn worker_loop(
             }
         }
 
+        // 3. Schedule automatic NSE OSD updates on live TCP link
+        if conn.is_some() {
+            let now = Instant::now();
+            let mut due_osd = false;
+            pending_osd_refreshes.retain(|when| {
+                if *when <= now {
+                    due_osd = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            let periodic_due = state.power == PowerState::On
+                && last_osd_poll.elapsed() >= Duration::from_secs(3)
+                && last_tx_at.elapsed() >= Duration::from_millis(400)
+                && tx_queue.is_empty()
+                && matches!(
+                    state.input,
+                    None
+                        | Some(InputSource::InternetRadio)
+                        | Some(InputSource::MusicServer)
+                        | Some(InputSource::Spotify)
+                        | Some(InputSource::AirPlay)
+                        | Some(InputSource::UsbFront)
+                        | Some(InputSource::UsbRear)
+                        | Some(InputSource::Favorites)
+                );
+            if (due_osd || periodic_due) && !tx_queue.iter().any(|q| q == "NSE") {
+                tx_queue.push_back("NSE".to_string());
+                last_osd_poll = now;
+            }
+        } else {
+            pending_osd_refreshes.clear();
+        }
+
         // 4. Send queued TX command respecting >= 60ms spacing
         if let Some(c) = conn.as_mut()
             && last_tx_at.elapsed() >= Duration::from_millis(60)
@@ -413,6 +515,14 @@ fn worker_loop(
                 Ok(()) => {
                     let _ = c.stream.flush();
                     last_tx_at = Instant::now();
+                    if cmd == "NSE" || cmd == "NSA" {
+                        last_osd_poll = last_tx_at;
+                    } else if should_schedule_osd_followup(&cmd) {
+                        pending_osd_refreshes.push(last_tx_at + Duration::from_millis(450));
+                        if cmd.starts_with("SI") || is_fv_recall_cmd(&cmd) {
+                            pending_osd_refreshes.push(last_tx_at + Duration::from_millis(1600));
+                        }
+                    }
                     emit_log(&event_tx, &egui_ctx, LogDirection::Tx, cmd);
                 }
                 Err(e) => {
@@ -489,7 +599,11 @@ fn format_rx_for_log(payload: &[u8]) -> String {
         start += 1;
     }
     let slice = &payload[start..];
-    if slice.len() >= 5 && &slice[0..3] == b"NSE" && slice[3].is_ascii_digit() {
+    if slice.len() >= 5
+        && (&slice[0..3] == b"NSE" || &slice[0..3] == b"NSA")
+        && slice[3].is_ascii_digit()
+        && slice[4] < 0x20
+    {
         let prefix = String::from_utf8_lossy(&slice[0..4]);
         let flag = slice[4];
         let text_slice = &slice[5..];
@@ -501,6 +615,41 @@ fn format_rx_for_log(payload: &[u8]) -> String {
         return format!("{prefix} [0x{flag:02X}] {text}");
     }
     String::from_utf8_lossy(slice).trim().to_string()
+}
+
+fn is_fv_recall_cmd(cmd: &str) -> bool {
+    let c = cmd.trim();
+    c.len() == 4
+        && c.starts_with("FV")
+        && c.as_bytes()[2].is_ascii_digit()
+        && c.as_bytes()[3].is_ascii_digit()
+}
+
+fn should_schedule_osd_followup(cmd: &str) -> bool {
+    let c = cmd.trim();
+    if c.starts_with("SI") && c != "SI?" {
+        return true;
+    }
+    if is_fv_recall_cmd(c) {
+        return true;
+    }
+    matches!(
+        c,
+        "NS90"
+            | "NS91"
+            | "NS92"
+            | "NS93"
+            | "NS94"
+            | "NS9A"
+            | "NS9B"
+            | "NS9C"
+            | "NS9D"
+            | "NS9E"
+            | "NS9F"
+            | "NS9G"
+            | "NS9X"
+            | "NS9Y"
+    )
 }
 
 fn emit_log(

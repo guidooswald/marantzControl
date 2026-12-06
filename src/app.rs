@@ -12,7 +12,8 @@ use crate::discovery::{DiscoveredDevice, scan_lan_async};
 use crate::protocol::{
     DimmerMode, IlluminationColor, InputCodeMap, InputSource, NavCommand, PowerState,
     ReceiverState, SpeakerResponse, TimerSchedule, format_balance_command, format_bass_command,
-    format_favorite_recall, format_favorite_store, format_sleep_command, format_treble_command,
+    format_favorite_delete, format_favorite_recall, format_favorite_store, format_sleep_command,
+    format_treble_command,
 };
 use crate::telnet::{ClientAction, LogDirection, LogEntry, TelnetEvent, TelnetHandle};
 use crate::theme::HardwarePalette;
@@ -660,15 +661,17 @@ impl MarantzApp {
                         self.send_cmd("DIM SEL");
                     }
 
+                    let clock_txt = self.state.clock_display.as_deref().unwrap_or("Clock");
                     if hw_button_mono(
                         ui,
                         &self.palette,
-                        "Clock",
+                        clock_txt,
                         62.0,
                         30.0,
                         false,
                         self.connected,
                     )
+                    .on_hover_text("Query receiver clock (CLK?)")
                     .clicked()
                     {
                         self.send_cmd("CLK?");
@@ -775,7 +778,7 @@ impl MarantzApp {
                 .inner_margin(Margin::same(8))
                 .show(&mut cols[0], |ui| {
                     let header = if self.state.nse_lines[0].text.is_empty() {
-                        "No OSD lines loaded (press Sync OSD)".to_string()
+                        "No OSD lines loaded (click SYNC OSD)".to_string()
                     } else {
                         self.state.nse_lines[0].text.clone()
                     };
@@ -925,7 +928,7 @@ impl MarantzApp {
                     {
                         self.send_cmd(NavCommand::PageDown.command());
                     }
-                    if hw_button(&mut p[2], &self.palette, "SYNC", 0.0, 32.0, false, self.connected)
+                    if hw_button(&mut p[2], &self.palette, "SYNC OSD", 0.0, 32.0, false, self.connected)
                         .on_hover_text("Refresh OSD lines (NSE)")
                         .clicked()
                     {
@@ -962,6 +965,25 @@ impl MarantzApp {
                         self.send_cmd(NavCommand::FastForward.command());
                     }
                 });
+
+                ui.add_space(6.0);
+                if hw_button(
+                    ui,
+                    &self.palette,
+                    "FAV CALL — RECALL PRESETS",
+                    0.0,
+                    32.0,
+                    false,
+                    true,
+                )
+                .on_hover_text("Open Internet Radio & Favorite presets (FV ?)")
+                .clicked()
+                {
+                    self.active_tab = WorkspaceTab::Favorites;
+                    if self.connected {
+                        self.send_cmd("FV ?");
+                    }
+                }
             });
         });
     }
@@ -1130,24 +1152,28 @@ impl MarantzApp {
     }
 
     fn tab_favorites(&mut self, ui: &mut egui::Ui) {
-        section_heading(ui, &self.palette, "FAVORITE PRESETS (01–50)");
+        let filled_count = self.state.favorites.iter().filter(|f| f.is_some()).count();
+        section_heading(
+            ui,
+            &self.palette,
+            &format!("FAVORITE PRESETS · CALL / STORE ({filled_count} SAVED ON UNIT)"),
+        );
         ui.add_space(6.0);
 
         ui.columns(4, |cols| {
             if hw_button(
                 &mut cols[0],
                 &self.palette,
-                "Open List",
+                "Refresh (FV ?)",
                 0.0,
                 32.0,
                 false,
                 self.connected,
             )
+            .on_hover_text("Load saved preset names from the M-CR510")
             .clicked()
             {
-                let cmd = InputSource::Favorites.to_wire_command(&self.config.input_overrides);
-                self.send_cmd(cmd);
-                self.send_cmd("NSE");
+                self.send_cmd("FV ?");
             }
             if hw_button(
                 &mut cols[1],
@@ -1158,9 +1184,11 @@ impl MarantzApp {
                 false,
                 self.connected,
             )
+            .on_hover_text("Add currently playing station to Favorites (FV MEM)")
             .clicked()
             {
                 self.send_cmd("FV MEM");
+                self.send_cmd("FV ?");
             }
             if hw_toggle_button(
                 &mut cols[2],
@@ -1182,9 +1210,9 @@ impl MarantzApp {
                 &mut cols[3],
                 &self.palette,
                 if self.fav_show_all {
-                    "Bank 01–12"
+                    "Show Filled"
                 } else {
-                    "All 01–50"
+                    "Show All 01–50"
                 },
                 0.0,
                 32.0,
@@ -1218,6 +1246,22 @@ impl MarantzApp {
                         self.config.save();
                         self.fav_editing_slot = None;
                     }
+                    if hw_button(
+                        ui,
+                        &self.palette,
+                        "Delete Slot",
+                        96.0,
+                        30.0,
+                        false,
+                        self.connected,
+                    )
+                    .on_hover_text("Remove preset from receiver memory (FVDEL)")
+                    .clicked()
+                    {
+                        self.send_cmd(format_favorite_delete(slot));
+                        self.send_cmd("FV ?");
+                        self.fav_editing_slot = None;
+                    }
                     if hw_button(ui, &self.palette, "Cancel", 80.0, 30.0, false, true).clicked() {
                         self.fav_editing_slot = None;
                     }
@@ -1226,18 +1270,33 @@ impl MarantzApp {
             ui.add_space(6.0);
         }
 
-        let max_slot: u8 = if self.fav_show_all { 50 } else { 12 };
-        let slots: Vec<u8> = (1..=max_slot).collect();
-        for chunk in slots.chunks(4) {
-            ui.columns(4, |cols| {
+        let slots: Vec<u8> = if self.fav_show_all {
+            (1..=50).collect()
+        } else {
+            let populated: Vec<u8> = (1u8..=50)
+                .filter(|&slot| {
+                    self.state.favorites[(slot - 1) as usize].is_some()
+                        || self.config.favorite_labels.contains_key(&slot)
+                })
+                .collect();
+            if populated.is_empty() {
+                (1..=12).collect()
+            } else {
+                populated
+            }
+        };
+
+        for chunk in slots.chunks(3) {
+            ui.columns(3, |cols| {
                 for (i, &slot) in chunk.iter().enumerate() {
-                    let custom = self
+                    let display_name = self
                         .config
                         .favorite_labels
                         .get(&slot)
                         .cloned()
-                        .unwrap_or_else(|| format!("Preset {slot:02}"));
-                    let caption = format!("{slot:02} · {custom}");
+                        .or_else(|| self.state.favorites[(slot - 1) as usize].clone())
+                        .unwrap_or_else(|| "Empty".to_string());
+                    let caption = format!("{slot:02} · {display_name}");
                     let resp = hw_button_mono(
                         &mut cols[i],
                         &self.palette,
@@ -1247,11 +1306,12 @@ impl MarantzApp {
                         self.fav_save_mode,
                         self.connected,
                     )
-                    .on_hover_text("Left-click: Recall/Store · Right-click: Rename");
+                    .on_hover_text("Left-click: Recall (FVxx) / Store · Right-click: Rename or Delete");
 
                     if resp.clicked() {
                         if self.fav_save_mode {
                             self.send_cmd(format_favorite_store(slot));
+                            self.send_cmd("FV ?");
                             self.fav_save_mode = false;
                         } else {
                             self.send_cmd(format_favorite_recall(slot));
