@@ -95,7 +95,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_title("Marantz M-CR510 Control")
+            .with_title(format!("Marantz M-CR510 Control · v{}", env!("APP_VERSION_SHORT")))
             .with_inner_size([1140.0, 730.0])
             .with_min_inner_size([1020.0, 640.0]),
         ..Default::default()

@@ -285,11 +285,12 @@ impl MarantzApp {
                                 .color(self.palette.accent_brass),
                         );
                         ui.label(
-                            RichText::new("MELODY STREAM · TELNET PORT 23")
+                            RichText::new(format!("MELODY STREAM · v{}", env!("APP_VERSION_SHORT")))
                                 .size(9.5)
                                 .monospace()
                                 .color(self.palette.text_muted),
-                        );
+                        )
+                        .on_hover_text(format!("Marantz M-CR510 Control v{}", env!("APP_VERSION_FULL")));
                     });
 
                     ui.add_space(10.0);
@@ -1669,6 +1670,14 @@ impl MarantzApp {
                 self.logs.clear();
             }
             ui.checkbox(&mut self.log_auto_scroll, "Auto-scroll");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("v{}", env!("APP_VERSION_FULL")))
+                        .size(10.5)
+                        .monospace()
+                        .color(self.palette.text_muted),
+                );
+            });
         });
 
         ui.add_space(6.0);

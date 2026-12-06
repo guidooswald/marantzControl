@@ -1,16 +1,48 @@
 use std::env;
 use std::fs::File;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn git_output(args: &[&str]) -> Option<String> {
+    let out = Command::new("git").args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    if Path::new(".git/HEAD").exists() {
+        println!("cargo:rerun-if-changed=.git/HEAD");
+    }
+    if Path::new(".git/refs/heads").exists() {
+        println!("cargo:rerun-if-changed=.git/refs/heads");
+    }
+    if Path::new(".git/refs/heads/main").exists() {
+        println!("cargo:rerun-if-changed=.git/refs/heads/main");
+    }
+
+    let major = env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| "0".to_string());
+    let minor = env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| "1".to_string());
+    let build_num = git_output(&["rev-list", "--count", "HEAD"]).unwrap_or_else(|| "0".to_string());
+    let git_hash = git_output(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "dev".to_string());
+
+    let short_ver = format!("{major}.{minor}.{build_num}");
+    let full_ver = format!("{major}.{minor}.{build_num} (build {build_num} · {git_hash})");
+    println!("cargo:rustc-env=APP_VERSION_SHORT={short_ver}");
+    println!("cargo:rustc-env=APP_VERSION_FULL={full_ver}");
 
     #[cfg(target_os = "windows")]
     {
         let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
         let ico_path = out_dir.join("app.ico");
         write_ico(&ico_path).expect("failed to generate app.ico");
+
+        let file_ver = format!("{major}.{minor}.{build_num}.0");
+        let prod_ver = format!("{short_ver} ({git_hash})");
 
         let mut res = winresource::WindowsResource::new();
         res.set_icon(ico_path.to_str().expect("invalid ico path"));
@@ -20,6 +52,8 @@ fn main() {
             "Native Windows Telnet Controller for Marantz M-CR510 Melody Stream",
         );
         res.set("CompanyName", "guidooswald");
+        res.set("FileVersion", &file_ver);
+        res.set("ProductVersion", &prod_ver);
         res.compile().expect("failed to compile Windows resources");
     }
 }
