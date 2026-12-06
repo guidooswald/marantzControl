@@ -368,7 +368,6 @@ pub enum NavCommand {
     Rewind,
     PageUp,
     PageDown,
-    RefreshOsd,
 }
 
 impl NavCommand {
@@ -388,7 +387,6 @@ impl NavCommand {
             NavCommand::Rewind => "NS9G",
             NavCommand::PageUp => "NS9X",
             NavCommand::PageDown => "NS9Y",
-            NavCommand::RefreshOsd => "NSE",
         }
     }
 }
@@ -524,14 +522,29 @@ impl Default for ReceiverState {
 }
 
 impl ReceiverState {
+    pub fn has_any_osd_text(&self) -> bool {
+        self.nse_lines.iter().any(|l| !l.text.is_empty())
+    }
+
+    pub fn apply_osd_lines(&mut self, lines: [NseLine; 9]) {
+        self.nse_lines = lines;
+    }
+
     pub fn apply_raw_frame(&mut self, raw: &[u8]) {
-        // Strip leading/trailing CR/LF bytes
+        // Strip leading CR/LF bytes
         let mut start = 0;
         let mut end = raw.len();
         while start < end && matches!(raw[start], b'\r' | b'\n') {
             start += 1;
         }
-        while end > start && matches!(raw[end - 1], b'\r' | b'\n') {
+        // Preserve byte 4 if it is a BridgeCo binary flag byte (0x0A) on NSE0..8 / NSA0..8
+        let is_nse_prefix = end >= start + 4
+            && (&raw[start..start + 3] == b"NSE" || &raw[start..start + 3] == b"NSA")
+            && raw[start + 3].is_ascii_digit();
+        while end > start
+            && (raw[end - 1] == b'\r'
+                || (raw[end - 1] == b'\n' && !(is_nse_prefix && end == start + 5)))
+        {
             end -= 1;
         }
         let slice = &raw[start..end];
@@ -1140,5 +1153,32 @@ mod tests {
 
         s.apply_raw_frame(b"CLK1635");
         assert_eq!(s.clock_display.as_deref(), Some("16:35"));
+    }
+
+    #[test]
+    fn preserves_nse_0x0a_flag_and_tracks_osd_helpers() {
+        let mut s = ReceiverState::default();
+        assert!(!s.has_any_osd_text());
+
+        // Trailing 0x0A at index 4 is the BridgeCo flag byte (cursor | playable), not LF framing
+        s.apply_raw_frame(b"NSE1\x0A");
+        assert!(s.nse_lines[1].is_cursor);
+        assert!(s.nse_lines[1].is_playable);
+        assert_eq!(s.nse_lines[1].text, "");
+        assert!(!s.has_any_osd_text());
+
+        let mut lines: [NseLine; 9] = std::array::from_fn(|_| NseLine::default());
+        lines[0].text = "Internet Radio".to_string();
+        lines[1] = NseLine {
+            text: "Station Alpha".to_string(),
+            is_cursor: true,
+            is_playable: true,
+            is_directory: false,
+            has_picture: false,
+        };
+        s.apply_osd_lines(lines);
+        assert!(s.has_any_osd_text());
+        assert_eq!(s.nse_lines[0].text, "Internet Radio");
+        assert_eq!(s.nse_lines[1].text, "Station Alpha");
     }
 }

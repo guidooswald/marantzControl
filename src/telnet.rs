@@ -5,9 +5,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::http_api;
 use crate::protocol::{
-    InputCodeMap, InputSource, PowerState, ReceiverState, format_volume_command,
-    initial_query_commands,
+    InputCodeMap, InputSource, PowerState, ReceiverState, format_favorite_recall,
+    format_volume_command, initial_query_commands,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +36,8 @@ pub enum ClientAction {
     SendCommand(String),
     SetVolumeCoalesced(u8),
     QueryAll,
+    RefreshOsd,
+    RecallFavorite(u8),
     UpdateInputMap(InputCodeMap),
 }
 
@@ -368,6 +371,8 @@ fn worker_loop(
     state.input_map = initial_map;
 
     let mut conn: Option<WorkerConn> = None;
+    let mut connected_host: Option<String> = None;
+    let mut http_osd_active = false;
     let mut demo: Option<DemoSim> = None;
 
     let mut tx_queue: VecDeque<String> = VecDeque::new();
@@ -384,6 +389,9 @@ fn worker_loop(
                     demo = None;
                     let _ = event_tx.send(TelnetEvent::DemoMode(false));
                     conn = None;
+                    connected_host = None;
+                    http_osd_active = false;
+                    pending_osd_refreshes.clear();
                     tx_queue.clear();
 
                     emit_log(&event_tx, &egui_ctx, LogDirection::Sys, format!("Connecting to {host}:{port}..."));
@@ -393,11 +401,13 @@ fn worker_loop(
                                 stream,
                                 rx_buf: Vec::with_capacity(1024),
                             });
+                            connected_host = Some(host.trim().to_string());
                             let _ = event_tx.send(TelnetEvent::Connected(format!("{host}:{port}")));
                             emit_log(&event_tx, &egui_ctx, LogDirection::Sys, "TCP link established. Querying receiver state...");
                             for cmd in initial_query_commands() {
                                 tx_queue.push_back(cmd);
                             }
+                            pending_osd_refreshes.push(Instant::now() + Duration::from_millis(250));
                         }
                         Err(e) => {
                             let _ = event_tx.send(TelnetEvent::Disconnected(Some(e.clone())));
@@ -407,7 +417,10 @@ fn worker_loop(
                 }
                 ClientAction::Disconnect => {
                     tx_queue.clear();
+                    pending_osd_refreshes.clear();
                     conn = None;
+                    connected_host = None;
+                    http_osd_active = false;
                     if demo.take().is_some() {
                         let _ = event_tx.send(TelnetEvent::DemoMode(false));
                     }
@@ -416,6 +429,9 @@ fn worker_loop(
                 }
                 ClientAction::StartDemo => {
                     conn = None;
+                    connected_host = None;
+                    http_osd_active = false;
+                    pending_osd_refreshes.clear();
                     tx_queue.clear();
                     let sim = DemoSim::new();
                     DemoSim::init_state(&mut state);
@@ -445,6 +461,63 @@ fn worker_loop(
                     for cmd in initial_query_commands() {
                         tx_queue.push_back(cmd);
                     }
+                    if conn.is_some() {
+                        pending_osd_refreshes.push(Instant::now() + Duration::from_millis(250));
+                    }
+                }
+                ClientAction::RefreshOsd => {
+                    if demo.is_some() {
+                        if !tx_queue.iter().any(|q| q == "NSE") {
+                            tx_queue.push_back("NSE".to_string());
+                        }
+                    } else if let Some(host) = connected_host.as_deref() {
+                        sync_http_osd(
+                            host,
+                            &mut state,
+                            &mut http_osd_active,
+                            &mut tx_queue,
+                            &event_tx,
+                            &egui_ctx,
+                            true,
+                        );
+                        last_osd_poll = Instant::now();
+                    }
+                }
+                ClientAction::RecallFavorite(slot) => {
+                    let clamped = slot.clamp(1, 50);
+                    if demo.is_some() {
+                        tx_queue.push_back(format_favorite_recall(clamped));
+                    } else if let Some(host) = connected_host.as_deref() {
+                        emit_log(
+                            &event_tx,
+                            &egui_ctx,
+                            LogDirection::Tx,
+                            format!("HTTP GET /goform/formiPhoneAppFavorite_Call.xml?{clamped:02}"),
+                        );
+                        match http_api::recall_favorite(host, clamped) {
+                            Ok(info) => {
+                                emit_log(&event_tx, &egui_ctx, LogDirection::Rx, info);
+                                if state.input.is_none() {
+                                    state.input = Some(InputSource::InternetRadio);
+                                    let _ = event_tx.send(TelnetEvent::StateUpdated(Box::new(state.clone())));
+                                    egui_ctx.request_repaint();
+                                }
+                                let now = Instant::now();
+                                pending_osd_refreshes.push(now + Duration::from_millis(700));
+                                pending_osd_refreshes.push(now + Duration::from_millis(2000));
+                                pending_osd_refreshes.push(now + Duration::from_millis(4000));
+                            }
+                            Err(e) => {
+                                emit_log(
+                                    &event_tx,
+                                    &egui_ctx,
+                                    LogDirection::Sys,
+                                    format!("HTTP favorite recall failed ({e}); falling back to Telnet FV"),
+                                );
+                                tx_queue.push_back(format_favorite_recall(clamped));
+                            }
+                        }
+                    }
                 }
                 ClientAction::UpdateInputMap(input_map) => {
                     state.input_map = input_map;
@@ -470,7 +543,7 @@ fn worker_loop(
             }
         }
 
-        // 3. Schedule automatic NSE OSD updates on live TCP link
+        // 3. Schedule automatic HTTP OSD updates on live TCP link
         if conn.is_some() {
             let now = Instant::now();
             let mut due_osd = false;
@@ -483,7 +556,7 @@ fn worker_loop(
                 }
             });
             let periodic_due = state.power == PowerState::On
-                && last_osd_poll.elapsed() >= Duration::from_secs(3)
+                && last_osd_poll.elapsed() >= Duration::from_millis(2500)
                 && last_tx_at.elapsed() >= Duration::from_millis(400)
                 && tx_queue.is_empty()
                 && matches!(
@@ -497,8 +570,20 @@ fn worker_loop(
                         | Some(InputSource::UsbRear)
                         | Some(InputSource::Favorites)
                 );
-            if (due_osd || periodic_due) && !tx_queue.iter().any(|q| q == "NSE") {
-                tx_queue.push_back("NSE".to_string());
+            if due_osd || periodic_due {
+                if let Some(host) = connected_host.as_deref() {
+                    sync_http_osd(
+                        host,
+                        &mut state,
+                        &mut http_osd_active,
+                        &mut tx_queue,
+                        &event_tx,
+                        &egui_ctx,
+                        false,
+                    );
+                } else if !tx_queue.iter().any(|q| q == "NSE") {
+                    tx_queue.push_back("NSE".to_string());
+                }
                 last_osd_poll = now;
             }
         } else {
@@ -528,17 +613,21 @@ fn worker_loop(
                 Err(e) => {
                     emit_log(&event_tx, &egui_ctx, LogDirection::Sys, format!("Write error: {e}"));
                     conn = None;
+                    connected_host = None;
+                    http_osd_active = false;
                     let _ = event_tx.send(TelnetEvent::Disconnected(Some(e.to_string())));
                 }
             }
         }
 
-        // 3. Read incoming CR-delimited frames from TCP socket
+        // 5. Read incoming CR-delimited frames from TCP socket
         if let Some(c) = conn.as_mut() {
             match c.stream.read(&mut read_tmp) {
                 Ok(0) => {
                     emit_log(&event_tx, &egui_ctx, LogDirection::Sys, "Receiver closed Telnet connection.");
                     conn = None;
+                    connected_host = None;
+                    http_osd_active = false;
                     let _ = event_tx.send(TelnetEvent::Disconnected(Some("Remote closed connection".to_string())));
                 }
                 Ok(n) => {
@@ -549,12 +638,14 @@ fn worker_loop(
                         let trimmed_len = frame.len().saturating_sub(1);
                         let payload = &frame[..trimmed_len];
                         if !payload.is_empty() {
-                            state.apply_raw_frame(payload);
+                            if !(http_osd_active && is_blank_nse_or_nsa_frame(payload)) {
+                                state.apply_raw_frame(payload);
+                                state_changed = true;
+                            }
                             let printable = format_rx_for_log(payload);
                             if !printable.is_empty() {
                                 emit_log(&event_tx, &egui_ctx, LogDirection::Rx, printable);
                             }
-                            state_changed = true;
                         }
                     }
                     if state_changed {
@@ -566,6 +657,8 @@ fn worker_loop(
                 Err(e) => {
                     emit_log(&event_tx, &egui_ctx, LogDirection::Sys, format!("Read error: {e}"));
                     conn = None;
+                    connected_host = None;
+                    http_osd_active = false;
                     let _ = event_tx.send(TelnetEvent::Disconnected(Some(e.to_string())));
                 }
             }
@@ -573,6 +666,86 @@ fn worker_loop(
             thread::sleep(Duration::from_millis(25));
         }
     }
+}
+
+fn sync_http_osd(
+    host: &str,
+    state: &mut ReceiverState,
+    http_osd_active: &mut bool,
+    tx_queue: &mut VecDeque<String>,
+    event_tx: &Sender<TelnetEvent>,
+    egui_ctx: &eframe::egui::Context,
+    manual: bool,
+) {
+    match http_api::fetch_osd(host) {
+        Ok(osd) => {
+            *http_osd_active = true;
+            let lines_changed = state.nse_lines != osd.lines;
+            let rpt_changed = osd.repeat.is_some_and(|r| r != state.repeat);
+            let shf_changed = osd.shuffle.is_some_and(|s| s != state.shuffle);
+            state.apply_osd_lines(osd.lines);
+            if let Some(r) = osd.repeat {
+                state.repeat = r;
+            }
+            if let Some(s) = osd.shuffle {
+                state.shuffle = s;
+            }
+            if lines_changed || rpt_changed || shf_changed {
+                let _ = event_tx.send(TelnetEvent::StateUpdated(Box::new(state.clone())));
+                egui_ctx.request_repaint();
+            }
+            if manual {
+                let summary = state
+                    .nse_lines
+                    .iter()
+                    .find(|l| !l.text.is_empty())
+                    .map(|l| l.text.as_str())
+                    .unwrap_or("(empty)");
+                emit_log(
+                    event_tx,
+                    egui_ctx,
+                    LogDirection::Rx,
+                    format!("HTTP OSD synced: {summary}"),
+                );
+            }
+        }
+        Err(e) => {
+            if manual {
+                emit_log(
+                    event_tx,
+                    egui_ctx,
+                    LogDirection::Sys,
+                    format!("HTTP OSD sync failed ({e}); falling back to Telnet NSE"),
+                );
+            }
+            if !tx_queue.iter().any(|q| q == "NSE") {
+                tx_queue.push_back("NSE".to_string());
+            }
+        }
+    }
+}
+
+fn is_blank_nse_or_nsa_frame(payload: &[u8]) -> bool {
+    let mut start = 0;
+    while start < payload.len() && payload[start] == b'\n' {
+        start += 1;
+    }
+    let slice = &payload[start..];
+    if slice.len() < 4
+        || (&slice[0..3] != b"NSE" && &slice[0..3] != b"NSA")
+        || !slice[3].is_ascii_digit()
+    {
+        return false;
+    }
+    let rest = if slice.len() > 4 && slice[4] < 0x20 {
+        &slice[5..]
+    } else {
+        &slice[4..]
+    };
+    let clean_len = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+    rest[..clean_len]
+        .iter()
+        .all(|&b| b == b' ' || b == b'\t' || b == b'\r' || b == b'\n')
 }
 
 fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, String> {

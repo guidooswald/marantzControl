@@ -3,6 +3,7 @@
 mod app;
 mod config;
 mod discovery;
+mod http_api;
 mod protocol;
 mod telnet;
 mod theme;

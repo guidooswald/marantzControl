@@ -12,8 +12,7 @@ use crate::discovery::{DiscoveredDevice, scan_lan_async};
 use crate::protocol::{
     DimmerMode, IlluminationColor, InputCodeMap, InputSource, NavCommand, PowerState,
     ReceiverState, SpeakerResponse, TimerSchedule, format_balance_command, format_bass_command,
-    format_favorite_delete, format_favorite_recall, format_favorite_store, format_sleep_command,
-    format_treble_command,
+    format_favorite_delete, format_favorite_store, format_sleep_command, format_treble_command,
 };
 use crate::telnet::{ClientAction, LogDirection, LogEntry, TelnetEvent, TelnetHandle};
 use crate::theme::HardwarePalette;
@@ -713,6 +712,9 @@ impl MarantzApp {
                     .clicked()
                     {
                         self.active_tab = tab;
+                        if tab == WorkspaceTab::SourcesBrowse && self.connected {
+                            self.telnet.send(ClientAction::RefreshOsd);
+                        }
                     }
                 }
             });
@@ -758,7 +760,7 @@ impl MarantzApp {
                     if resp.clicked() && self.connected {
                         let cmd = src.to_wire_command(&self.config.input_overrides);
                         self.send_cmd(cmd);
-                        self.send_cmd("NSE");
+                        self.telnet.send(ClientAction::RefreshOsd);
                     }
                 }
             });
@@ -777,10 +779,16 @@ impl MarantzApp {
                 .corner_radius(CornerRadius::same(3))
                 .inner_margin(Margin::same(8))
                 .show(&mut cols[0], |ui| {
-                    let header = if self.state.nse_lines[0].text.is_empty() {
+                    let header = if !self.state.has_any_osd_text() {
                         "No OSD lines loaded (click SYNC OSD)".to_string()
-                    } else {
+                    } else if !self.state.nse_lines[0].text.is_empty() {
                         self.state.nse_lines[0].text.clone()
+                    } else {
+                        self.state
+                            .input
+                            .as_ref()
+                            .map(|s| s.label().to_string())
+                            .unwrap_or_else(|| "OSD".to_string())
                     };
                     ui.label(
                         RichText::new(header)
@@ -929,10 +937,10 @@ impl MarantzApp {
                         self.send_cmd(NavCommand::PageDown.command());
                     }
                     if hw_button(&mut p[2], &self.palette, "SYNC OSD", 0.0, 32.0, false, self.connected)
-                        .on_hover_text("Refresh OSD lines (NSE)")
+                        .on_hover_text("Refresh OSD lines")
                         .clicked()
                     {
-                        self.send_cmd(NavCommand::RefreshOsd.command());
+                        self.telnet.send(ClientAction::RefreshOsd);
                     }
                 });
 
@@ -1306,7 +1314,7 @@ impl MarantzApp {
                         self.fav_save_mode,
                         self.connected,
                     )
-                    .on_hover_text("Left-click: Recall (FVxx) / Store · Right-click: Rename or Delete");
+                    .on_hover_text("Left-click: Recall Favorite / Store · Right-click: Rename or Delete");
 
                     if resp.clicked() {
                         if self.fav_save_mode {
@@ -1314,7 +1322,7 @@ impl MarantzApp {
                             self.send_cmd("FV ?");
                             self.fav_save_mode = false;
                         } else {
-                            self.send_cmd(format_favorite_recall(slot));
+                            self.telnet.send(ClientAction::RecallFavorite(slot));
                         }
                     }
                     if resp.secondary_clicked() {

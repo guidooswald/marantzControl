@@ -1,0 +1,510 @@
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+use crate::protocol::{NseLine, RepeatMode, ShuffleMode};
+
+const HTTP_PORT: u16 = 80;
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(700);
+const READ_TIMEOUT: Duration = Duration::from_millis(1200);
+const WRITE_TIMEOUT: Duration = Duration::from_millis(1200);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpOsdResult {
+    pub lines: [NseLine; 9],
+    pub play_status: Option<String>,
+    pub repeat: Option<RepeatMode>,
+    pub shuffle: Option<ShuffleMode>,
+}
+
+impl Default for HttpOsdResult {
+    fn default() -> Self {
+        Self {
+            lines: std::array::from_fn(|_| NseLine::default()),
+            play_status: None,
+            repeat: None,
+            shuffle: None,
+        }
+    }
+}
+
+pub fn http10_get(host: &str, path: &str) -> Result<(u16, String), String> {
+    let clean_host = host.trim();
+    let req = format!(
+        "GET {path} HTTP/1.0\r\nHost: {clean_host}\r\nConnection: close\r\n\r\n"
+    );
+    send_http10(clean_host, req.as_bytes())
+}
+
+pub fn http10_post_xml(host: &str, path: &str, xml_body: &str) -> Result<(u16, String), String> {
+    let clean_host = host.trim();
+    let body_bytes = xml_body.as_bytes();
+    let hdr = format!(
+        "POST {path} HTTP/1.0\r\nHost: {clean_host}\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
+    );
+    let mut payload = Vec::with_capacity(hdr.len() + body_bytes.len());
+    payload.extend_from_slice(hdr.as_bytes());
+    payload.extend_from_slice(body_bytes);
+    send_http10(clean_host, &payload)
+}
+
+fn send_http10(host: &str, request: &[u8]) -> Result<(u16, String), String> {
+    let target = format!("{host}:{HTTP_PORT}");
+    let addrs: Vec<SocketAddr> = target
+        .to_socket_addrs()
+        .map_err(|e| format!("HTTP address error: {e}"))?
+        .collect();
+    let addr = addrs
+        .first()
+        .copied()
+        .ok_or_else(|| "No HTTP IP address resolved".to_string())?;
+
+    let mut stream =
+        TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| format!("HTTP connect: {e}"))?;
+    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+    let _ = stream.set_nodelay(true);
+
+    stream
+        .write_all(request)
+        .map_err(|e| format!("HTTP write: {e}"))?;
+    let _ = stream.flush();
+
+    let mut raw = Vec::with_capacity(4096);
+    let mut buf = [0u8; 2048];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if raw.len() > 262_144 {
+                    break;
+                }
+            }
+            Err(ref e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => break,
+            Err(e) => {
+                if raw.is_empty() {
+                    return Err(format!("HTTP read: {e}"));
+                }
+                break;
+            }
+        }
+    }
+
+    parse_http_response(&raw)
+}
+
+fn parse_http_response(raw: &[u8]) -> Result<(u16, String), String> {
+    let text = String::from_utf8_lossy(raw);
+    let (head, body) = if let Some(idx) = text.find("\r\n\r\n") {
+        (&text[..idx], &text[idx + 4..])
+    } else if let Some(idx) = text.find("\n\n") {
+        (&text[..idx], &text[idx + 2..])
+    } else {
+        (text.as_ref(), "")
+    };
+
+    let status_line = head.lines().next().unwrap_or_default();
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| format!("Invalid HTTP response status: {status_line:?}"))?;
+
+    Ok((status, body.to_string()))
+}
+
+pub fn fetch_osd(host: &str) -> Result<HttpOsdResult, String> {
+    let status_res = http10_get(host, "/goform/formNetAudio_StatusXml.xml");
+    let mut primary_err: Option<String> = None;
+
+    if let Ok((code, body)) = status_res {
+        if code == 200 {
+            let mut parsed = parse_net_audio_status_xml(&body);
+            if parsed.lines.iter().any(|l| !l.text.is_empty()) {
+                return Ok(parsed);
+            }
+            // Fallback/enrichment when formNetAudio_StatusXml.xml has all-empty lines
+            if let Ok(app_osd) = fetch_app_command_net_audio(host) {
+                if app_osd.lines.iter().any(|l| !l.text.is_empty()) {
+                    return Ok(app_osd);
+                }
+                parsed.play_status = app_osd.play_status;
+                parsed.repeat = app_osd.repeat;
+                parsed.shuffle = app_osd.shuffle;
+            }
+            return Ok(parsed);
+        }
+        primary_err = Some(format!("HTTP {code} from formNetAudio_StatusXml.xml"));
+    } else if let Err(e) = status_res {
+        primary_err = Some(e);
+    }
+
+    fetch_app_command_net_audio(host).map_err(|app_err| {
+        primary_err
+            .map(|p| format!("{p}; {app_err}"))
+            .unwrap_or(app_err)
+    })
+}
+
+fn fetch_app_command_net_audio(host: &str) -> Result<HttpOsdResult, String> {
+    // GoAhead-Webs requires CRLF line endings in AppCommand.xml bodies
+    let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<tx>\r\n <cmd id=\"1\">GetNetAudioStatus</cmd>\r\n</tx>";
+    let (code, body) = http10_post_xml(host, "/goform/AppCommand.xml", xml)?;
+    if code != 200 {
+        return Err(format!("HTTP {code} from AppCommand.xml"));
+    }
+    Ok(parse_app_command_net_audio_xml(&body))
+}
+
+pub fn recall_favorite(host: &str, slot: u8) -> Result<String, String> {
+    let clamped = slot.clamp(1, 50);
+    let path = format!("/goform/formiPhoneAppFavorite_Call.xml?{clamped:02}");
+    let (code, _body) = http10_get(host, &path)?;
+    if code != 200 {
+        return Err(format!("HTTP {code} for {path}"));
+    }
+    Ok(format!("HTTP {code} {path}"))
+}
+
+pub fn parse_net_audio_status_xml(xml: &str) -> HttpOsdResult {
+    let mut out = HttpOsdResult::default();
+    let flags = extract_block(xml, "<chFlag>", "</chFlag>")
+        .map(extract_value_tags)
+        .unwrap_or_default();
+    let sz_lines = extract_block(xml, "<szLine>", "</szLine>")
+        .map(extract_value_tags)
+        .unwrap_or_default();
+
+    for idx in 0..9 {
+        let text = sz_lines
+            .get(idx)
+            .map(|s| unescape_xml(s).trim().to_string())
+            .unwrap_or_default();
+        let flag = flags
+            .get(idx)
+            .and_then(|f| f.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        out.lines[idx] = NseLine {
+            text,
+            is_cursor: (flag & 0x08) != 0,
+            is_directory: (flag & 0x05) != 0,
+            is_playable: (flag & 0x02) != 0,
+            has_picture: (flag & 0x80) != 0,
+        };
+    }
+
+    out
+}
+
+pub fn parse_app_command_net_audio_xml(xml: &str) -> HttpOsdResult {
+    let mut out = HttpOsdResult::default();
+    let cmd_type = extract_simple_tag(xml, "type")
+        .map(|s| unescape_xml(&s).trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if let Some(title) = extract_text_by_id(xml, "title") {
+        out.lines[0].text = title;
+    }
+
+    for line_idx in 0..=6 {
+        let id = format!("line{line_idx}");
+        if let Some((text, flag)) = extract_text_with_flag(xml, &id) {
+            let f = flag.as_deref().unwrap_or("");
+            out.lines[line_idx + 1] = NseLine {
+                text,
+                is_cursor: f.contains('s') || f.contains('c'),
+                is_directory: f.contains('d'),
+                is_playable: f.contains('p') || f.contains('q'),
+                has_picture: false,
+            };
+        }
+    }
+
+    if out.lines[8].text.is_empty() && cmd_type == "browse" {
+        let pos = extract_simple_tag(xml, "listposition").unwrap_or_default();
+        let max = extract_simple_tag(xml, "listmax").unwrap_or_default();
+        let pos_t = pos.trim();
+        let max_t = max.trim();
+        if !pos_t.is_empty() && !max_t.is_empty() && max_t != "0" {
+            out.lines[8].text = format!("[ {pos_t}/{max_t} ]");
+        }
+    }
+
+    out.play_status = extract_simple_tag(xml, "playstatus")
+        .map(|s| unescape_xml(&s).trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    out.repeat = extract_simple_tag(xml, "repeat").and_then(|s| match s.trim().to_ascii_uppercase().as_str() {
+        "ONE" | "1" => Some(RepeatMode::One),
+        "ALL" => Some(RepeatMode::All),
+        "OFF" => Some(RepeatMode::Off),
+        _ => None,
+    });
+
+    out.shuffle = extract_simple_tag(xml, "shuffle").and_then(|s| match s.trim().to_ascii_uppercase().as_str() {
+        "ON" | "ALL" => Some(ShuffleMode::On),
+        "OFF" => Some(ShuffleMode::Off),
+        _ => None,
+    });
+
+    out
+}
+
+fn extract_block<'a>(xml: &'a str, open_tag: &str, close_tag: &str) -> Option<&'a str> {
+    let start = xml.find(open_tag)? + open_tag.len();
+    let end_rel = xml[start..].find(close_tag)?;
+    Some(&xml[start..start + end_rel])
+}
+
+fn extract_value_tags(block: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut rest = block;
+    while let Some(open_start) = rest.find("<value>") {
+        let after_open = &rest[open_start + "<value>".len()..];
+        let Some(close_rel) = after_open.find("</value>") else {
+            break;
+        };
+        values.push(after_open[..close_rel].to_string());
+        rest = &after_open[close_rel + "</value>".len()..];
+    }
+    values
+}
+
+fn extract_simple_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end_rel = xml[start..].find(&close)?;
+    Some(xml[start..start + end_rel].to_string())
+}
+
+fn extract_text_by_id(xml: &str, id: &str) -> Option<String> {
+    extract_text_with_flag(xml, id).map(|(txt, _)| txt)
+}
+
+fn extract_text_with_flag(xml: &str, id: &str) -> Option<(String, Option<String>)> {
+    let needle_dq = format!("id=\"{id}\"");
+    let needle_sq = format!("id='{id}'");
+    let mut rest = xml;
+    while let Some(pos) = rest.find("<text ") {
+        let after = &rest[pos..];
+        let Some(gt_pos) = after.find('>') else {
+            break;
+        };
+        let open_tag = &after[..gt_pos];
+        if open_tag.contains(&needle_dq) || open_tag.contains(&needle_sq) {
+            let content_start = &after[gt_pos + 1..];
+            let close_pos = content_start.find("</text>")?;
+            let raw_text = &content_start[..close_pos];
+            let flag = extract_attr(open_tag, "flag");
+            return Some((unescape_xml(raw_text).trim().to_string(), flag));
+        }
+        rest = &after[gt_pos + 1..];
+    }
+    None
+}
+
+fn extract_attr(tag_head: &str, attr: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let pat = format!("{attr}={quote}");
+        if let Some(start) = tag_head.find(&pat) {
+            let after = &tag_head[start + pat.len()..];
+            if let Some(end) = after.find(quote) {
+                return Some(after[..end].to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn unescape_xml(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        if let Some(semi) = after_amp.find(';')
+            && semi <= 10
+        {
+            let entity = &after_amp[..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => entity[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after_amp[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_net_audio_status_browse_and_play_modes() {
+        let browse_xml = r#"<?xml version="1.0" encoding="utf-8" ?>
+<item>
+<chFlag>
+<value>0</value>
+<value>12</value>
+<value>0</value>
+<value>0</value>
+<value>0</value>
+<value>0</value>
+<value>0</value>
+<value>0</value>
+<value>0</value>
+<value>0</value>
+</chFlag>
+<szLine>
+<value>Radio Native</value>
+<value>Search by Keyword</value>
+<value></value>
+<value></value>
+<value></value>
+<value></value>
+<value></value>
+<value></value>
+<value>   [    1/1  ]</value>
+<value></value>
+</szLine>
+</item>"#;
+
+        let parsed = parse_net_audio_status_xml(browse_xml);
+        assert_eq!(parsed.lines[0].text, "Radio Native");
+        assert_eq!(parsed.lines[1].text, "Search by Keyword");
+        assert!(parsed.lines[1].is_cursor);
+        assert!(parsed.lines[1].is_directory);
+        assert!(!parsed.lines[1].is_playable);
+        assert_eq!(parsed.lines[8].text, "[    1/1  ]");
+
+        let play_xml = r#"<?xml version="1.0" encoding="utf-8" ?>
+<item>
+<chFlag>
+<value>0</value>
+<value>10</value>
+<value>0</value>
+<value>0</value>
+<value>0</value>
+<value>0</value>
+<value>0</value>
+<value>0</value>
+<value>0</value>
+</chFlag>
+<szLine>
+<value>Now Playing</value>
+<value>Radio Paradise &amp; Friends</value>
+<value>Khruangbin - Texas Moon</value>
+<value>MP3 320kbps</value>
+<value></value>
+<value>02:14</value>
+<value></value>
+<value></value>
+<value></value>
+</szLine>
+</item>"#;
+
+        let play = parse_net_audio_status_xml(play_xml);
+        assert_eq!(play.lines[0].text, "Now Playing");
+        assert_eq!(play.lines[1].text, "Radio Paradise & Friends");
+        assert!(play.lines[1].is_cursor);
+        assert!(play.lines[1].is_playable);
+        assert_eq!(play.lines[2].text, "Khruangbin - Texas Moon");
+        assert_eq!(play.lines[5].text, "02:14");
+    }
+
+    #[test]
+    fn parses_app_command_net_audio_browse_and_play_modes() {
+        let browse_xml = r#"<?xml version="1.0" encoding="utf-8" ?>
+<rx>
+<cmd>
+<type>browse</type>
+<text id="scridValue">102.1</text>
+<text id="scrid">Internet Radio.1</text>
+<text id="sourceicon">26</text>
+<text id="title">Radio Native</text>
+<text id="line0" flag="dsq">Search by Keyword</text>
+<text id="line1"></text>
+<text id="line2"></text>
+<text id="line3"></text>
+<text id="line4"></text>
+<text id="line5"></text>
+<text id="line6"></text>
+<playstatus>Stop</playstatus>
+<playcontents></playcontents>
+<listmax>1</listmax>
+<listposition>1</listposition>
+<repeat>OFF</repeat>
+<shuffle>OFF</shuffle>
+</cmd>
+</rx>"#;
+
+        let browse = parse_app_command_net_audio_xml(browse_xml);
+        assert_eq!(browse.lines[0].text, "Radio Native");
+        assert_eq!(browse.lines[1].text, "Search by Keyword");
+        assert!(browse.lines[1].is_cursor);
+        assert!(browse.lines[1].is_directory);
+        assert!(browse.lines[1].is_playable);
+        assert_eq!(browse.lines[8].text, "[ 1/1 ]");
+        assert_eq!(browse.play_status.as_deref(), Some("Stop"));
+        assert_eq!(browse.repeat, Some(RepeatMode::Off));
+        assert_eq!(browse.shuffle, Some(ShuffleMode::Off));
+
+        let play_xml = r#"<?xml version="1.0" encoding="utf-8" ?>
+<rx>
+<cmd>
+<type>play</type>
+<text id="title">Now Playing</text>
+<text id="line0" flag="sp">Jazz FM &apos;Live&apos;</text>
+<text id="line1">Bill Evans Trio</text>
+<text id="line2">03:42</text>
+<playstatus>Play</playstatus>
+<repeat>ALL</repeat>
+<shuffle>ON</shuffle>
+</cmd>
+</rx>"#;
+
+        let play = parse_app_command_net_audio_xml(play_xml);
+        assert_eq!(play.lines[0].text, "Now Playing");
+        assert_eq!(play.lines[1].text, "Jazz FM 'Live'");
+        assert!(play.lines[1].is_cursor);
+        assert!(play.lines[1].is_playable);
+        assert_eq!(play.lines[2].text, "Bill Evans Trio");
+        assert_eq!(play.lines[3].text, "03:42");
+        assert_eq!(play.lines[8].text, "");
+        assert_eq!(play.play_status.as_deref(), Some("Play"));
+        assert_eq!(play.repeat, Some(RepeatMode::All));
+        assert_eq!(play.shuffle, Some(ShuffleMode::On));
+    }
+
+    #[test]
+    fn unescapes_xml_entities() {
+        assert_eq!(
+            unescape_xml("Rock &amp; Roll &lt;FM&gt; &quot;1&quot; &apos;A&apos; &#65;&#x21;"),
+            "Rock & Roll <FM> \"1\" 'A' A!"
+        );
+    }
+}
