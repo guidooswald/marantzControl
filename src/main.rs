@@ -91,10 +91,10 @@ fn load_industrial_fonts(ctx: &egui::Context) {
 }
 
 pub const DEFAULT_WINDOW_WIDTH: f32 = 820.0;
-pub const DEFAULT_WINDOW_HEIGHT: f32 = 540.0;
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 508.0;
 pub const CONSOLE_DRAWER_HEIGHT: f32 = 210.0;
 pub const MIN_WINDOW_WIDTH: f32 = 760.0;
-pub const MIN_WINDOW_HEIGHT: f32 = 510.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 496.0;
 
 fn main() -> eframe::Result<()> {
     let launch_opts = LaunchOptions::from_args();

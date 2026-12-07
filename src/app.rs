@@ -18,8 +18,8 @@ use crate::telnet::{ClientAction, LogDirection, LogEntry, TelnetEvent, TelnetHan
 use crate::theme::HardwarePalette;
 use crate::widgets::{
     bipolar_fader, fit_text_to_width, hardware_source_button, hw_button, hw_button_mono,
-    hw_swatch_button, hw_toggle_button, oled_display, rotary_volume_knob, section_heading,
-    status_led, unipolar_fader,
+    hw_swatch_button, hw_toggle_button, hw_toggle_button_resp, oled_display, rotary_volume_knob,
+    section_heading, status_led, unipolar_fader,
 };
 use crate::{CONSOLE_DRAWER_HEIGHT, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT};
 
@@ -227,6 +227,7 @@ impl MarantzApp {
         let host = self.host_input.trim().to_string();
         if host.is_empty() {
             self.last_error = Some("Enter receiver IP address or hostname".to_string());
+            self.show_setup = true;
             return;
         }
         let port = self.port_input.trim().parse::<u16>().unwrap_or(23);
@@ -294,195 +295,95 @@ impl MarantzApp {
         }
     }
 
-    fn render_header(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("hardware_header")
-            .frame(
-                egui::Frame::new()
-                    .fill(self.palette.deck_panel)
-                    .stroke(Stroke::new(1.0_f32, self.palette.border_hairline))
-                    .inner_margin(Margin::symmetric(10, 5)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(
-                            RichText::new("MARANTZ M-CR510")
-                                .size(13.5)
-                                .strong()
-                                .color(self.palette.accent_brass),
-                        );
-                        ui.label(
-                            RichText::new(format!("MELODY STREAM · v{}", env!("APP_VERSION_SHORT")))
-                                .size(9.0)
-                                .monospace()
-                                .color(self.palette.text_muted),
-                        )
-                        .on_hover_text(format!("Marantz M-CR510 Control v{}", env!("APP_VERSION_FULL")));
-                    });
-
-                    ui.add_space(6.0);
-
-                    // Compact connection capsule
-                    self.palette
-                        .well_frame()
-                        .inner_margin(Margin::symmetric(6, 3))
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            ui.horizontal(|ui| {
-                                let (led_rect, _) =
-                                    ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
-                                let led_col = if self.connected {
-                                    if self.demo_mode {
-                                        self.palette.accent_amber
-                                    } else {
-                                        self.palette.led_green
-                                    }
-                                } else {
-                                    self.palette.led_red
-                                };
-                                status_led(
-                                    ui.painter(),
-                                    led_rect.center(),
-                                    3.8,
-                                    led_col,
-                                    self.connected || self.last_error.is_some(),
-                                );
-
-                                ui.add_sized(
-                                    [130.0, 26.0],
-                                    egui::TextEdit::singleline(&mut self.host_input)
-                                        .hint_text("192.168.1.50")
-                                        .font(FontId::monospace(13.0))
-                                        .horizontal_align(Align::Center)
-                                        .vertical_align(Align::Center),
-                                );
-
-                                if !self.config.recent_hosts.is_empty() {
-                                    egui::ComboBox::from_id_salt("recent_hosts_combo")
-                                        .width(18.0)
-                                        .height(26.0)
-                                        .selected_text("")
-                                        .show_ui(ui, |ui| {
-                                            for h in self.config.recent_hosts.clone() {
-                                                if ui.selectable_label(self.host_input == h, &h).clicked() {
-                                                    self.host_input = h;
-                                                }
-                                            }
-                                        });
-                                }
-
-                                ui.label(
-                                    RichText::new(":")
-                                        .monospace()
-                                        .size(13.0)
-                                        .strong()
-                                        .color(self.palette.text_muted),
-                                );
-                                ui.add_sized(
-                                    [38.0, 26.0],
-                                    egui::TextEdit::singleline(&mut self.port_input)
-                                        .font(FontId::monospace(13.0))
-                                        .horizontal_align(Align::Center)
-                                        .vertical_align(Align::Center),
-                                );
-
-                                if self.connected && !self.demo_mode {
-                                    if hw_button(
-                                        ui,
-                                        &self.palette,
-                                        "Disconnect",
-                                        76.0,
-                                        26.0,
-                                        false,
-                                        true,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.telnet.send(ClientAction::Disconnect);
-                                    }
-                                } else if hw_button(
-                                    ui,
-                                    &self.palette,
-                                    "Connect",
-                                    76.0,
-                                    26.0,
-                                    false,
-                                    true,
-                                )
-                                .clicked()
-                                {
-                                    self.trigger_connect();
-                                }
-                            });
-                        });
-
-                    // Right-aligned utilities: Setup modal + Power
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        let is_on = self.state.power == PowerState::On;
-                        let pwr_label = match self.state.power {
-                            PowerState::On => "POWER ON",
-                            PowerState::Standby => "STANDBY",
-                            PowerState::Unknown => "POWER",
-                        };
-                        let led_col = if is_on {
-                            self.palette.led_green
-                        } else {
-                            self.palette.led_amber
-                        };
-                        if hw_toggle_button(
-                            ui,
-                            &self.palette,
-                            pwr_label,
-                            is_on,
-                            led_col,
-                            96.0,
-                            26.0,
-                            self.connected,
-                        ) {
-                            if is_on {
-                                self.send_cmd("PWSTANDBY");
-                            } else {
-                                self.send_cmd("PWON");
-                            }
-                        }
-
-                        if hw_button(
-                            ui,
-                            &self.palette,
-                            "Setup",
-                            58.0,
-                            26.0,
-                            self.show_setup || self.demo_mode,
-                            true,
-                        )
-                        .on_hover_text("Scan LAN, Sync, Finish, Demo & Preferences")
-                        .clicked()
-                        {
-                            self.show_setup = !self.show_setup;
-                        }
-                    });
-                });
-
-                if let Some(err) = &self.last_error {
-                    ui.add_space(3.0);
-                    ui.label(
-                        RichText::new(format!("LINK NOTICE: {err}"))
-                            .size(10.5)
-                            .monospace()
-                            .color(self.palette.led_red),
-                    );
-                }
-            });
-    }
-
     fn render_left_deck(&mut self, ui: &mut egui::Ui) {
         self.palette.panel_frame().show(ui, |ui| {
             ui.set_min_width(230.0);
 
-            section_heading(ui, &self.palette, "OLED DISPLAY");
-            ui.add_space(2.0);
+            ui.columns(2, |cols| {
+                let is_on = self.state.power == PowerState::On;
+                let pwr_label = match self.state.power {
+                    PowerState::On => "POWER ON",
+                    PowerState::Standby => "STANDBY",
+                    PowerState::Unknown => "POWER",
+                };
+                let pwr_led = if is_on {
+                    self.palette.led_green
+                } else {
+                    self.palette.led_amber
+                };
+                if hw_toggle_button_resp(
+                    &mut cols[0],
+                    &self.palette,
+                    pwr_label,
+                    is_on,
+                    pwr_led,
+                    0.0,
+                    26.0,
+                    self.connected,
+                )
+                .on_hover_text("Toggle receiver power (PWON / PWSTANDBY)")
+                .clicked()
+                    && self.connected
+                {
+                    if is_on {
+                        self.send_cmd("PWSTANDBY");
+                    } else {
+                        self.send_cmd("PWON");
+                    }
+                }
+
+                let live_connected = self.connected && !self.demo_mode;
+                let conn_label = if live_connected {
+                    "Disconnect"
+                } else {
+                    "Connect"
+                };
+                let conn_led = if live_connected {
+                    self.palette.led_green
+                } else if self.demo_mode {
+                    self.palette.accent_amber
+                } else {
+                    self.palette.led_red
+                };
+                let conn_active = live_connected || self.demo_mode || self.last_error.is_some();
+                let conn_tip = if live_connected {
+                    format!(
+                        "Connected to {}:{} — click to disconnect",
+                        self.host_input, self.port_input
+                    )
+                } else if self.demo_mode {
+                    format!(
+                        "Demo mode active — click to connect to {}:{}",
+                        self.host_input, self.port_input
+                    )
+                } else {
+                    format!(
+                        "Connect to {}:{} (change IP/Port in Setup)",
+                        self.host_input, self.port_input
+                    )
+                };
+                if hw_toggle_button_resp(
+                    &mut cols[1],
+                    &self.palette,
+                    conn_label,
+                    conn_active,
+                    conn_led,
+                    0.0,
+                    26.0,
+                    true,
+                )
+                .on_hover_text(conn_tip)
+                .clicked()
+                {
+                    if live_connected {
+                        self.telnet.send(ClientAction::Disconnect);
+                    } else {
+                        self.trigger_connect();
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
             oled_display(ui, &self.palette, &self.state, self.connected, self.demo_mode);
 
             ui.add_space(4.0);
@@ -670,16 +571,21 @@ impl MarantzApp {
 
     fn render_right_workspace(&mut self, ui: &mut egui::Ui) {
         self.palette.panel_frame().show(ui, |ui| {
-            // Equal-width workspace tab bar (4 main tabs)
+            // Equal-width workspace tab bar (4 main tabs) + Setup button
             let tabs = WorkspaceTab::all();
-            ui.columns(tabs.len(), |cols| {
-                for (i, &tab) in tabs.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let setup_w = 64.0_f32;
+                let tabs_total_w = (ui.available_width() - setup_w - 5.0).max(200.0);
+                let tab_w = ((tabs_total_w - 5.0 * (tabs.len() as f32 - 1.0)) / tabs.len() as f32)
+                    .max(50.0);
+                for &tab in tabs {
                     let active = self.active_tab == tab;
                     if hw_button(
-                        &mut cols[i],
+                        ui,
                         &self.palette,
                         tab.title(),
-                        0.0,
+                        tab_w,
                         26.0,
                         active,
                         true,
@@ -691,6 +597,20 @@ impl MarantzApp {
                             self.telnet.send(ClientAction::RefreshOsd);
                         }
                     }
+                }
+                if hw_button(
+                    ui,
+                    &self.palette,
+                    "Setup",
+                    setup_w,
+                    26.0,
+                    self.show_setup || self.demo_mode,
+                    true,
+                )
+                .on_hover_text("Receiver IP/Port, Scan LAN, Sync, Finish, Demo & Preferences")
+                .clicked()
+                {
+                    self.show_setup = !self.show_setup;
                 }
             });
 
@@ -1647,30 +1567,50 @@ impl MarantzApp {
                     }
 
                     ui.add_space(4.0);
-                    if let Some(last) = self.logs.back() {
-                        let arrow = match last.direction {
-                            LogDirection::Tx => "TX",
-                            LogDirection::Rx => "RX",
-                            LogDirection::Sys => "SYS",
-                        };
-                        let preview = format!("[{}] {}: {}", last.timestamp, arrow, last.text);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(preview)
-                                    .monospace()
-                                    .size(10.5)
-                                    .color(self.palette.text_muted),
-                            )
-                            .truncate(),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new("Ready — click ^ CONSOLE or press F12")
-                                .monospace()
-                                .size(10.5)
-                                .color(self.palette.text_muted),
-                        );
-                    }
+                    let preview_w = (ui.available_width() - 165.0).max(40.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(preview_w, 22.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            if !self.connected
+                                && let Some(err) = &self.last_error
+                            {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("LINK NOTICE: {err}"))
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(self.palette.led_red),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(err);
+                            } else if let Some(last) = self.logs.back() {
+                                let arrow = match last.direction {
+                                    LogDirection::Tx => "TX",
+                                    LogDirection::Rx => "RX",
+                                    LogDirection::Sys => "SYS",
+                                };
+                                let preview = format!("[{}] {}: {}", last.timestamp, arrow, last.text);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(preview)
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(self.palette.text_muted),
+                                    )
+                                    .truncate(),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("Ready — click ^ CONSOLE or press F12")
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(self.palette.text_muted),
+                                );
+                            }
+                        },
+                    );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let badge = if self.demo_mode {
@@ -1678,7 +1618,7 @@ impl MarantzApp {
                         } else if self.connected {
                             "LINKED"
                         } else {
-                            "OFFLINE"
+                            "DISCONNECTED"
                         };
                         let badge_col = if self.demo_mode {
                             self.palette.accent_amber
@@ -1694,6 +1634,19 @@ impl MarantzApp {
                                 .strong()
                                 .color(badge_col),
                         );
+                        ui.label(
+                            RichText::new("·")
+                                .monospace()
+                                .size(10.0)
+                                .color(self.palette.text_muted),
+                        );
+                        ui.label(
+                            RichText::new(format!("v{}", env!("APP_VERSION_SHORT")))
+                                .monospace()
+                                .size(10.0)
+                                .color(self.palette.text_muted),
+                        )
+                        .on_hover_text(format!("Marantz M-CR510 Control v{}", env!("APP_VERSION_FULL")));
                     });
                 });
 
@@ -1800,6 +1753,113 @@ impl MarantzApp {
             .resizable(false)
             .default_width(470.0)
             .show(ctx, |ui| {
+                section_heading(ui, &self.palette, "RECEIVER CONNECTION");
+                ui.add_space(4.0);
+                self.palette.well_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let (led_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
+                        let led_col = if self.connected {
+                            if self.demo_mode {
+                                self.palette.accent_amber
+                            } else {
+                                self.palette.led_green
+                            }
+                        } else {
+                            self.palette.led_red
+                        };
+                        status_led(
+                            ui.painter(),
+                            led_rect.center(),
+                            3.8,
+                            led_col,
+                            self.connected || self.last_error.is_some(),
+                        );
+
+                        let host_resp = ui.add_sized(
+                            [150.0, 26.0],
+                            egui::TextEdit::singleline(&mut self.host_input)
+                                .hint_text("192.168.1.50")
+                                .font(FontId::monospace(13.0))
+                                .horizontal_align(Align::Center)
+                                .vertical_align(Align::Center),
+                        );
+
+                        if !self.config.recent_hosts.is_empty() {
+                            egui::ComboBox::from_id_salt("recent_hosts_combo")
+                                .width(18.0)
+                                .height(26.0)
+                                .selected_text("")
+                                .show_ui(ui, |ui| {
+                                    for h in self.config.recent_hosts.clone() {
+                                        if ui.selectable_label(self.host_input == h, &h).clicked() {
+                                            self.host_input = h;
+                                        }
+                                    }
+                                });
+                        }
+
+                        ui.label(
+                            RichText::new(":")
+                                .monospace()
+                                .size(13.0)
+                                .strong()
+                                .color(self.palette.text_muted),
+                        );
+                        let port_resp = ui.add_sized(
+                            [42.0, 26.0],
+                            egui::TextEdit::singleline(&mut self.port_input)
+                                .font(FontId::monospace(13.0))
+                                .horizontal_align(Align::Center)
+                                .vertical_align(Align::Center),
+                        );
+
+                        let enter_connect = (host_resp.lost_focus() || port_resp.lost_focus())
+                            && ui.input(|i| i.key_pressed(Key::Enter));
+
+                        if self.connected && !self.demo_mode {
+                            if hw_button(
+                                ui,
+                                &self.palette,
+                                "Disconnect",
+                                84.0,
+                                26.0,
+                                false,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.telnet.send(ClientAction::Disconnect);
+                            }
+                        } else if hw_button(
+                            ui,
+                            &self.palette,
+                            "Connect",
+                            84.0,
+                            26.0,
+                            false,
+                            true,
+                        )
+                        .clicked()
+                            || enter_connect
+                        {
+                            self.trigger_connect();
+                        }
+                    });
+
+                    if let Some(err) = &self.last_error {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("LINK NOTICE: {err}"))
+                                .size(10.5)
+                                .monospace()
+                                .color(self.palette.led_red),
+                        );
+                    }
+                });
+
+                ui.add_space(8.0);
                 section_heading(ui, &self.palette, "UTILITIES & DISPLAY");
                 ui.add_space(4.0);
                 ui.columns(4, |cols| {
@@ -2076,7 +2136,6 @@ impl eframe::App for MarantzApp {
             ctx.request_repaint();
         }
 
-        self.render_header(ctx);
         self.render_console_drawer(ctx);
         self.render_setup_window(ctx);
         self.render_discovery_window(ctx);

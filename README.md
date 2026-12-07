@@ -6,7 +6,7 @@ A standalone, single-file native Windows controller for the **Marantz M-CR510 (M
 
 ## Versioning
 
-Releases use `0.1.<build>` (auto-incremented from the Git commit count at compile time). The active version and build identifier (`v0.1.<build> (build <n> · <commit>)`) are shown in the window title, header bar, **CONSOLE** tab, and Windows executable File Properties.
+Releases use `0.1.<build>` (auto-incremented from the Git commit count at compile time). The active version and build identifier (`v0.1.<build>`) is shown in the window title, the bottom-right console status bar beside `LINKED` / `DISCONNECTED`, the expanded console drawer, the **Setup** modal, and Windows executable File Properties.
 
 ## Prerequisite on the M-CR510
 
@@ -17,8 +17,8 @@ To allow remote control and power-on from standby over the network, enable **Net
 ## Features
 
 - **Single Portable Executable**: Built in Rust (`eframe`/`egui` + static CRT) as a single native Windows executable (`marantz-cr510.exe`) with zero installation or external runtime dependencies.
-- **Compact Mini-Controller (`820×540`) + Setup Modal**: Clean single-row header (`MARANTZ M-CR510`, `IP:Port`, `Connect`, `Setup`, `Power`) with zero-scroll main tabs; **Setup** holds `Scan LAN`, `Sync`, theme finish switch, `Demo` mode, volume soft limit, and `SI` wire-code overrides.
-- **Slide-Out Console Drawer (`^ CONSOLE` / `F12`)**: Slim bottom status strip shows the latest log message and connection badge; clicking **`^ CONSOLE`** (or pressing `F12` / ``Ctrl+` ``) expands the live Telnet/HTTP log drawer downward without disturbing the main layout.
+- **Compact Headerless Controller (`820×508`) + Setup Modal**: No top bar clutter — **Power** and **Connect** sit directly above the OLED display alongside the **SOURCES**, **TONE & EQ**, **FAVORITES**, **TIMERS**, and **Setup** buttons with zero-scroll main tabs; **Setup** holds receiver `IP:Port`, recent hosts, `Scan LAN`, `Sync`, theme finish switch, `Demo` mode, volume soft limit, and `SI` wire-code overrides.
+- **Slide-Out Console Drawer (`^ CONSOLE` / `F12`)**: Slim bottom status strip shows the latest log message, version number, and connection badge (`LINKED` / `DISCONNECTED` / `DEMO`); clicking **`^ CONSOLE`** (or pressing `F12` / ``Ctrl+` ``) expands the live Telnet/HTTP log drawer downward without disturbing the main layout.
 - **Manual Connection Control**: Connects only when you click **Connect** or select a receiver in **Scan LAN** (no unprompted auto-connect on launch or background reconnect loops).
 - **Marantz-Only LAN Discovery**: Concurrent **mDNS** (`Marantz-M-CR510.local`, AirPlay/RAOP, HTTP, Spotify Connect) and **SSDP / UPnP** scanning that filters out non-Marantz network devices.
 - **Two Hardware Finishes**: Switchable **Anodized Graphite** and **Champagne Silver** themes with Windows `Bahnschrift` + `Consolas` typography and a recessed OLED bezel featuring hardware-style marquee scrolling for long track and station titles (hover to pause and inspect).

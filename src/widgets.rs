@@ -225,7 +225,7 @@ fn hw_button_inner(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn hw_toggle_button(
+pub fn hw_toggle_button_resp(
     ui: &mut Ui,
     palette: &HardwarePalette,
     label: &str,
@@ -234,7 +234,7 @@ pub fn hw_toggle_button(
     width: f32,
     height: f32,
     enabled: bool,
-) -> bool {
+) -> Response {
     let w = if width <= 0.0 {
         ui.available_width().max(40.0)
     } else {
@@ -295,7 +295,22 @@ pub fn hw_toggle_button(
         },
     );
 
-    enabled && response.clicked()
+    response
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hw_toggle_button(
+    ui: &mut Ui,
+    palette: &HardwarePalette,
+    label: &str,
+    active: bool,
+    led_color: Color32,
+    width: f32,
+    height: f32,
+    enabled: bool,
+) -> bool {
+    hw_toggle_button_resp(ui, palette, label, active, led_color, width, height, enabled).clicked()
+        && enabled
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -474,7 +489,7 @@ pub fn oled_display(
     let (line0, line1, line2) = if !connected {
         (
             "NO LINK".to_string(),
-            "Enter M-CR510 IP or Scan LAN".to_string(),
+            "Press Connect or open Setup".to_string(),
             "Port 23 · Network Control: Always On".to_string(),
         )
     } else if state.power == PowerState::Standby {
