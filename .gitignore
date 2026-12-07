@@ -1,5 +1,7 @@
 /target
+/dist
 *.pdb
+*.msix
 marantz-cr510.json
 .vscode/
 Thumbs.db

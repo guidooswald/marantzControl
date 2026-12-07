@@ -81,6 +81,20 @@ cargo build --release
 
 The single executable is generated at `target\release\marantz-cr510.exe`.
 
+## Microsoft Store Installer (MSIX)
+
+To package a Microsoft Store-ready `.msix` installer (requires the Windows 10/11 SDK `makeappx.exe`):
+
+```powershell
+.\store\build-msix.ps1 `
+  -PackageIdentityName "<ReservedIdentityName>" `
+  -Publisher "CN=<PartnerCenterPublisherId>" `
+  -PublisherDisplayName "<YourPublisherName>"
+```
+
+- Outputs `dist\marantz-cr510-<version>-x64.msix` (or pass `-SignSelfSigned` to sign a local sideload test build).
+- Localized Store titles, descriptions, feature bullets, search terms, and certification notes for **English**, **French**, **Spanish**, and **German** live in [`store/STORE_LISTINGS.md`](store/STORE_LISTINGS.md).
+
 ## Security
 
 The Marantz M-CR510 exposes cleartext Telnet (port 23) and HTTP (port 80) control without authentication, so use this app only on a trusted private home LAN. See [`SECURITY.md`](SECURITY.md) for the full security policy and audit report.
