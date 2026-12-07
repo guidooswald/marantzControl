@@ -21,7 +21,7 @@ To allow remote control and power-on from standby over the network, enable **Net
 - **Slide-Out Console Drawer (`^ CONSOLE` / `F12`)**: Slim bottom status strip shows the latest log message and connection badge; clicking **`^ CONSOLE`** (or pressing `F12` / ``Ctrl+` ``) expands the live Telnet/HTTP log drawer downward without disturbing the main layout.
 - **Manual Connection Control**: Connects only when you click **Connect** or select a receiver in **Scan LAN** (no unprompted auto-connect on launch or background reconnect loops).
 - **Marantz-Only LAN Discovery**: Concurrent **mDNS** (`Marantz-M-CR510.local`, AirPlay/RAOP, HTTP, Spotify Connect) and **SSDP / UPnP** scanning that filters out non-Marantz network devices.
-- **Two Hardware Finishes**: Switchable **Anodized Graphite** and **Champagne Silver** themes with Windows `Bahnschrift` + `Consolas` typography and a recessed OLED bezel.
+- **Two Hardware Finishes**: Switchable **Anodized Graphite** and **Champagne Silver** themes with Windows `Bahnschrift` + `Consolas` typography and a recessed OLED bezel featuring hardware-style marquee scrolling for long track and station titles (hover to pause and inspect).
 - **Full M-CR510 Control (Telnet Port 23 + HTTP/1.0 XML Port 80)**:
   - **Power & Volume**: Power On / Standby (`PWON` / `PWSTANDBY`), custom rotary volume knob with soft-limit arc, `VOL -` / `VOL +` steps, and Mute (`MUON` / `MUOFF`).
   - **Input Source Matrix**: Internet Radio, Music Server (DLNA), Spotify, AirPlay, USB Front, USB Rear, Optical In, Analog In, and Favorites, with customizable `SI` wire-code overrides.

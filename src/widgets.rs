@@ -1,3 +1,8 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::time::Duration;
+
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Response, Sense, Shape,
     Stroke, StrokeKind, Ui, Vec2,
@@ -5,6 +10,38 @@ use eframe::egui::{
 
 use crate::protocol::{PowerState, ReceiverState};
 use crate::theme::HardwarePalette;
+
+const OLED_MARQUEE_PAUSE_SECS: f64 = 1.8;
+const OLED_MARQUEE_SPEED_PX_PER_SEC: f32 = 32.0;
+const OLED_MARQUEE_GAP_PX: f32 = 42.0;
+
+#[derive(Clone, Copy)]
+struct OledMarqueeState {
+    text_hash: u64,
+    elapsed: f64,
+    last_time: f64,
+}
+
+fn hash_oled_text(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn marquee_scroll_offset(elapsed_secs: f64, text_width: f32, viewport_width: f32) -> f32 {
+    if text_width <= viewport_width || viewport_width <= 0.0 {
+        return 0.0;
+    }
+    let cycle_dist = text_width + OLED_MARQUEE_GAP_PX;
+    let scroll_secs = f64::from(cycle_dist) / f64::from(OLED_MARQUEE_SPEED_PX_PER_SEC);
+    let total_cycle = OLED_MARQUEE_PAUSE_SECS + scroll_secs;
+    let phase = elapsed_secs.max(0.0) % total_cycle;
+    if phase < OLED_MARQUEE_PAUSE_SECS {
+        0.0
+    } else {
+        ((phase - OLED_MARQUEE_PAUSE_SECS) * f64::from(OLED_MARQUEE_SPEED_PX_PER_SEC)) as f32
+    }
+}
 
 pub fn section_heading(ui: &mut Ui, palette: &HardwarePalette, title: &str) {
     ui.horizontal(|ui| {
@@ -360,8 +397,9 @@ pub fn oled_display(
     demo_mode: bool,
 ) {
     let desired = Vec2::new(ui.available_width(), 78.0);
-    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
+    let paused = response.hovered();
 
     painter.rect(
         rect,
@@ -491,38 +529,152 @@ pub fn oled_display(
         (l0, l1, l2)
     };
 
-    painter.text(
-        Pos2::new(pad_x, rect.top() + 27.0),
-        Align2::LEFT_CENTER,
-        truncate_oled(&line0, 26),
+    let ov0 = paint_oled_marquee_line(
+        ui,
+        0,
+        &line0,
         FontId::new(10.0, FontFamily::Monospace),
         palette.oled_dim,
+        palette.oled_bg,
+        pad_x,
+        right_x,
+        rect.top() + 27.0,
+        paused,
     );
-    painter.text(
-        Pos2::new(pad_x, rect.top() + 45.5),
-        Align2::LEFT_CENTER,
-        truncate_oled(&line1, 23),
+    let ov1 = paint_oled_marquee_line(
+        ui,
+        1,
+        &line1,
         FontId::new(12.5, FontFamily::Monospace),
         palette.oled_text,
+        palette.oled_bg,
+        pad_x,
+        right_x,
+        rect.top() + 45.5,
+        paused,
     );
-    painter.text(
-        Pos2::new(pad_x, rect.top() + 64.5),
-        Align2::LEFT_CENTER,
-        truncate_oled(&line2, 27),
+    let ov2 = paint_oled_marquee_line(
+        ui,
+        2,
+        &line2,
         FontId::new(10.0, FontFamily::Monospace),
         palette.oled_dim,
+        palette.oled_bg,
+        pad_x,
+        right_x,
+        rect.top() + 64.5,
+        paused,
     );
+
+    if ov0 || ov1 || ov2 {
+        if !paused {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
+        let full_text: Vec<&str> = [line0.as_str(), line1.as_str(), line2.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !full_text.is_empty() {
+            response.on_hover_text(full_text.join("\n"));
+        }
+    }
 }
 
-fn truncate_oled(s: &str, max_chars: usize) -> String {
-    let count = s.chars().count();
-    if count <= max_chars {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
+#[allow(clippy::too_many_arguments)]
+fn paint_oled_marquee_line(
+    ui: &Ui,
+    line_idx: usize,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    oled_bg: Color32,
+    left_x: f32,
+    right_x: f32,
+    center_y: f32,
+    paused: bool,
+) -> bool {
+    let avail_w = (right_x - left_x).max(1.0);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, color);
+    let text_w = galley.size().x;
+    let text_h = galley.size().y;
+    let top_y = center_y - text_h * 0.5;
+
+    let clip_rect = Rect::from_min_max(
+        Pos2::new(left_x, top_y - 1.0),
+        Pos2::new(right_x, top_y + text_h + 1.0),
+    );
+    let line_painter = ui.painter_at(clip_rect);
+
+    if text_w <= avail_w + 0.5 {
+        line_painter.galley(Pos2::new(left_x, top_y), galley, color);
+        return false;
     }
+
+    let now = ui.input(|i| i.time);
+    let text_hash = hash_oled_text(text);
+    let id = egui::Id::new(("oled_marquee", line_idx));
+    let elapsed = ui.ctx().data_mut(|d| {
+        let mut state = match d.get_temp::<OledMarqueeState>(id) {
+            Some(prev) if prev.text_hash == text_hash => {
+                let dt = (now - prev.last_time).clamp(0.0, 0.25);
+                OledMarqueeState {
+                    text_hash,
+                    elapsed: if paused {
+                        prev.elapsed
+                    } else {
+                        prev.elapsed + dt
+                    },
+                    last_time: now,
+                }
+            }
+            _ => OledMarqueeState {
+                text_hash,
+                elapsed: 0.0,
+                last_time: now,
+            },
+        };
+        let elapsed = state.elapsed;
+        state.last_time = now;
+        d.insert_temp(id, state);
+        elapsed
+    });
+
+    let offset = marquee_scroll_offset(elapsed, text_w, avail_w);
+    let cycle_dist = text_w + OLED_MARQUEE_GAP_PX;
+    let primary_x = left_x - offset;
+    line_painter.galley(Pos2::new(primary_x, top_y), Arc::clone(&galley), color);
+    if primary_x + cycle_dist < right_x {
+        line_painter.galley(Pos2::new(primary_x + cycle_dist, top_y), galley, color);
+    }
+
+    let alphas = [75_u8, 155_u8, 235_u8];
+    let strip_w = 2.0_f32;
+    for (idx, alpha) in alphas.iter().enumerate() {
+        let fade_col = Color32::from_rgba_unmultiplied(oled_bg.r(), oled_bg.g(), oled_bg.b(), *alpha);
+        let rx0 = right_x - (3 - idx) as f32 * strip_w;
+        line_painter.rect_filled(
+            Rect::from_min_max(Pos2::new(rx0, top_y - 1.0), Pos2::new(rx0 + strip_w, top_y + text_h + 1.0)),
+            CornerRadius::ZERO,
+            fade_col,
+        );
+    }
+    if offset > 0.5 {
+        for (idx, alpha) in alphas.iter().rev().enumerate() {
+            let fade_col =
+                Color32::from_rgba_unmultiplied(oled_bg.r(), oled_bg.g(), oled_bg.b(), *alpha);
+            let lx0 = left_x + idx as f32 * strip_w;
+            line_painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(lx0, top_y - 1.0),
+                    Pos2::new(lx0 + strip_w, top_y + text_h + 1.0),
+                ),
+                CornerRadius::ZERO,
+                fade_col,
+            );
+        }
+    }
+
+    true
 }
 
 pub fn rotary_volume_knob(
@@ -998,4 +1150,40 @@ fn fader_row(
     );
 
     updated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marquee_stays_zero_when_text_fits() {
+        assert_eq!(marquee_scroll_offset(0.0, 120.0, 200.0), 0.0);
+        assert_eq!(marquee_scroll_offset(5.0, 200.0, 200.0), 0.0);
+        assert_eq!(marquee_scroll_offset(10.0, 300.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn marquee_pauses_then_scrolls_and_wraps() {
+        let text_w = 320.0;
+        let view_w = 210.0;
+
+        assert_eq!(marquee_scroll_offset(0.0, text_w, view_w), 0.0);
+        assert_eq!(
+            marquee_scroll_offset(OLED_MARQUEE_PAUSE_SECS - 0.1, text_w, view_w),
+            0.0
+        );
+
+        let mid = marquee_scroll_offset(OLED_MARQUEE_PAUSE_SECS + 1.0, text_w, view_w);
+        assert!((mid - OLED_MARQUEE_SPEED_PX_PER_SEC).abs() < 0.01);
+
+        let cycle_secs = f64::from(text_w + OLED_MARQUEE_GAP_PX)
+            / f64::from(OLED_MARQUEE_SPEED_PX_PER_SEC);
+        let wrapped = marquee_scroll_offset(
+            OLED_MARQUEE_PAUSE_SECS + cycle_secs + 0.1,
+            text_w,
+            view_w,
+        );
+        assert_eq!(wrapped, 0.0);
+    }
 }
