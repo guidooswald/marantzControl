@@ -28,8 +28,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$PackageIdentityName = 'guidooswald.MarantzMCR510Control',
-    [string]$Publisher = 'CN=guidooswald',
+    [string]$PackageIdentityName = 'guidooswald.marantzControl',
+    [string]$Publisher = 'CN=4B938E11-DD71-4D17-BB73-B7B777963388',
     [string]$PublisherDisplayName = 'guidooswald',
     [switch]$SkipCargoBuild,
     [switch]$SignSelfSigned
