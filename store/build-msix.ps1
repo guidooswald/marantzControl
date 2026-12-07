@@ -29,6 +29,7 @@
 [CmdletBinding()]
 param(
     [string]$PackageIdentityName = 'guidooswald.marantzControl',
+    [string]$DisplayName = 'marantzControl',
     [string]$Publisher = 'CN=4B938E11-DD71-4D17-BB73-B7B777963388',
     [string]$PublisherDisplayName = 'guidooswald',
     [switch]$SkipCargoBuild,
@@ -111,6 +112,7 @@ try {
     $ManifestXml = [System.IO.File]::ReadAllText($TemplatePath, [System.Text.Encoding]::UTF8)
     $ManifestXml = $ManifestXml.
         Replace('{{PACKAGE_IDENTITY_NAME}}', $PackageIdentityName).
+        Replace('{{DISPLAY_NAME}}', $DisplayName).
         Replace('{{PUBLISHER}}', $Publisher).
         Replace('{{PUBLISHER_DISPLAY_NAME}}', $PublisherDisplayName).
         Replace('{{VERSION}}', $StoreVersion)

@@ -12,7 +12,7 @@
     ProcessorArchitecture="x64" />
 
   <Properties>
-    <DisplayName>Controller for Marantz M-CR510</DisplayName>
+    <DisplayName>{{DISPLAY_NAME}}</DisplayName>
     <PublisherDisplayName>{{PUBLISHER_DISPLAY_NAME}}</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
@@ -37,7 +37,7 @@
       Executable="marantz-cr510.exe"
       EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
-        DisplayName="Controller for Marantz M-CR510"
+        DisplayName="{{DISPLAY_NAME}}"
         Description="Desktop remote controller for the Marantz M-CR510 Melody Stream network receiver over LAN."
         BackgroundColor="#161513"
         Square150x150Logo="Assets\Square150x150Logo.png"
