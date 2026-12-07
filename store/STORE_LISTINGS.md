@@ -199,8 +199,10 @@ Hinweis: Unabhängiges Open-Source-Programm (MIT-Lizenz) für den Marantz M-CR51
 2. **`runFullTrust` Restricted Capability Justification** (copy into Partner Center *Notes for certification*):
    > Controller for Marantz M-CR510 is a packaged native Rust/Win32 desktop application (`Windows.FullTrustApplication`) that communicates directly over TCP Port 23 (Telnet), HTTP Port 80, and local UDP mDNS/SSDP (Ports 5353/1900) to control a user's Marantz M-CR510 hardware audio receiver on their private home LAN. It requires `runFullTrust` to run as an un-sandboxed Win32 OpenGL/egui desktop utility and read/write local preferences in `%APPDATA%` / portable mode.
 
-3. **Privacy Declaration**:
-   This application does not collect, store, or transmit any user telemetry, analytics, or personal information to external servers. All network communication remains strictly inside the user's private local area network (LAN) between the PC and the Marantz receiver.
+3. **Privacy Policy URL & Declaration**:
+   - **Privacy Policy URL** (for Microsoft Partner Center):
+     `https://github.com/guidooswald/marantzControl/blob/main/PRIVACY.md`
+   - Summary: This application does not collect, store, or transmit any user telemetry, analytics, or personal information to external servers. All network communication remains strictly inside the user's private local area network (LAN) between the PC and the Marantz receiver.
 
 4. **Visual Assets**:
    - Store Listing Icon (`300x300`): `store/listing/StoreListingIcon300x300.png`
