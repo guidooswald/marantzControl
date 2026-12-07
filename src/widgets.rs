@@ -1,3 +1,9 @@
+//! Custom-painted industrial Hi-Fi UI widgets mimicking Marantz aluminum hardware controls.
+//!
+//! Includes engraved section headings, jewel LED indicators, hardware push/toggle/swatch buttons,
+//! a recessed 3-line OLED bezel with smooth marquee scrolling, a 270-degree rotary volume knob with
+//! a soft-limit safety arc, and calibrated bipolar/unipolar faders.
+
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -11,8 +17,11 @@ use eframe::egui::{
 use crate::protocol::{PowerState, ReceiverState};
 use crate::theme::HardwarePalette;
 
+/// Seconds to hold the start of an overflowing OLED string legible before scrolling begins.
 const OLED_MARQUEE_PAUSE_SECS: f64 = 1.8;
+/// Horizontal scroll speed in logical pixels per second (matches M-CR510 front display cadence).
 const OLED_MARQUEE_SPEED_PX_PER_SEC: f32 = 32.0;
+/// Blank trailing gap (in pixels) separating the end of a scrolling line from its wrapped repeat.
 const OLED_MARQUEE_GAP_PX: f32 = 42.0;
 
 #[derive(Clone, Copy)]
@@ -28,6 +37,7 @@ fn hash_oled_text(text: &str) -> u64 {
     hasher.finish()
 }
 
+/// Computes horizontal scroll offset for a continuous pause-then-scroll marquee cycle.
 fn marquee_scroll_offset(elapsed_secs: f64, text_width: f32, viewport_width: f32) -> f32 {
     if text_width <= viewport_width || viewport_width <= 0.0 {
         return 0.0;
@@ -43,6 +53,7 @@ fn marquee_scroll_offset(elapsed_secs: f64, text_width: f32, viewport_width: f32
     }
 }
 
+/// Renders an uppercase hardware section label with a horizontal hairline divider rule.
 pub fn section_heading(ui: &mut Ui, palette: &HardwarePalette, title: &str) {
     ui.horizontal(|ui| {
         ui.label(
@@ -62,6 +73,7 @@ pub fn section_heading(ui: &mut Ui, palette: &HardwarePalette, title: &str) {
     });
 }
 
+/// Paints a recessed circular status LED with a dark bezel and specular glint when lit.
 pub fn status_led(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32, active: bool) {
     let bezel = Color32::from_rgb(0x10, 0x10, 0x0F);
     painter.circle_filled(center, radius + 1.4, bezel);
@@ -80,6 +92,7 @@ pub fn status_led(painter: &egui::Painter, center: Pos2, radius: f32, color: Col
     }
 }
 
+/// Binary-truncates `text` with `'…'` until it fits within `max_width` pixels.
 pub fn fit_text_to_width(
     painter: &egui::Painter,
     text: &str,
@@ -224,6 +237,7 @@ fn hw_button_inner(
     response
 }
 
+/// Machined toggle button with embedded jewel LED returning its `egui::Response` (for hover tooltips).
 #[allow(clippy::too_many_arguments)]
 pub fn hw_toggle_button_resp(
     ui: &mut Ui,
@@ -298,6 +312,7 @@ pub fn hw_toggle_button_resp(
     response
 }
 
+/// Convenience wrapper around [`hw_toggle_button_resp`] returning `true` only when clicked while enabled.
 #[allow(clippy::too_many_arguments)]
 pub fn hw_toggle_button(
     ui: &mut Ui,
@@ -404,6 +419,7 @@ pub fn hw_swatch_button(
     response
 }
 
+/// Paints the recessed 3-line OLED front-panel display with mode badges, Sleep indicator, and marquee scrolling.
 pub fn oled_display(
     ui: &mut Ui,
     palette: &HardwarePalette,
@@ -595,6 +611,7 @@ pub fn oled_display(
     }
 }
 
+/// Draws one OLED line, scrolling horizontally like hardware whenever text exceeds the viewport (`returns overflow`).
 #[allow(clippy::too_many_arguments)]
 fn paint_oled_marquee_line(
     ui: &Ui,
@@ -692,6 +709,7 @@ fn paint_oled_marquee_line(
     true
 }
 
+/// Paints the 270-degree machined rotary volume knob supporting drag, scroll-wheel, soft-limit ticks, and double-click reset.
 pub fn rotary_volume_knob(
     ui: &mut Ui,
     palette: &HardwarePalette,
@@ -869,6 +887,7 @@ pub fn rotary_volume_knob(
     new_vol
 }
 
+/// Paints a large two-line input source selector tile with an amber active top bar.
 pub fn hardware_source_button(
     ui: &mut Ui,
     palette: &HardwarePalette,
@@ -950,6 +969,7 @@ pub fn hardware_source_button(
     response
 }
 
+/// Calibrated center-zero horizontal fader for Bass, Treble, and Balance (`double-click` resets to 0).
 #[allow(clippy::too_many_arguments)]
 pub fn bipolar_fader(
     ui: &mut Ui,
@@ -975,6 +995,7 @@ pub fn bipolar_fader(
     .map(|v| (v.round() as i8).clamp(min, max))
 }
 
+/// Unipolar horizontal fader for scalar settings such as the Master Volume soft limit.
 #[allow(clippy::too_many_arguments)]
 pub fn unipolar_fader(
     ui: &mut Ui,

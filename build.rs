@@ -1,9 +1,16 @@
+//! Build-time metadata, versioning, and Windows executable resource embedding.
+//!
+//! Computes `APP_VERSION_SHORT` (`0.1.<commit_count>`) and `APP_VERSION_FULL` from Git history,
+//! procedurally renders a matching 32/64 px `.ico` file inside `OUT_DIR`, and compiles Win32
+//! version-info & icon resources into the native binary via `winresource`.
+
 use std::env;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Runs a short read-only `git` command to extract build metadata (returns `None` outside Git checkouts).
 fn git_output(args: &[&str]) -> Option<String> {
     let out = Command::new("git").args(args).output().ok()?;
     if !out.status.success() {
@@ -14,6 +21,7 @@ fn git_output(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
+    // Re-run only when build logic or the current branch HEAD changes.
     println!("cargo:rerun-if-changed=build.rs");
     if Path::new(".git/HEAD").exists() {
         println!("cargo:rerun-if-changed=.git/HEAD");
@@ -58,6 +66,7 @@ fn main() {
     }
 }
 
+/// Encodes 32 px and 64 px RGBA icons into a standard multi-image Windows `.ico` container.
 #[cfg(target_os = "windows")]
 fn write_ico(path: &PathBuf) -> std::io::Result<()> {
     let sizes: [u32; 2] = [32, 64];
@@ -94,6 +103,7 @@ fn write_ico(path: &PathBuf) -> std::io::Result<()> {
     file.write_all(&out)
 }
 
+/// Renders one square icon bitmap as a Windows 32-bit bottom-up BGRA DIB + 1-bit AND mask.
 #[cfg(target_os = "windows")]
 fn render_icon_bmp(size: u32) -> Vec<u8> {
     let mut buf = Vec::new();

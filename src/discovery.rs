@@ -1,3 +1,9 @@
+//! Marantz-only LAN device discovery via concurrent mDNS (UDP `5353`) and SSDP/UPnP (`1900`).
+//!
+//! Filters out non-Marantz UPnP renderers (NAS boxes, Sonos, TVs) and enforces strict SSRF guards
+//! before fetching any UPnP `LOCATION` XML descriptor (origin-IP match, private/link-local LAN only,
+//! CRLF rejection, and `64 KiB` read cap).
+
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
@@ -5,8 +11,10 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Upper bound on bytes read from a discovered UPnP XML descriptor (`64 KiB`).
 const MAX_UPNP_XML_BYTES: u64 = 65_536;
 
+/// Receiver entry surfaced in the "Scan LAN" discovery dialog.
 #[derive(Debug, Clone)]
 pub struct DiscoveredDevice {
     pub ip: String,
@@ -15,6 +23,7 @@ pub struct DiscoveredDevice {
     pub mdns_host: Option<String>,
 }
 
+/// Spawns a non-blocking background LAN scan and wakes `egui` once results arrive.
 pub fn scan_lan_async(
     egui_ctx: eframe::egui::Context,
 ) -> mpsc::Receiver<Vec<DiscoveredDevice>> {
@@ -27,6 +36,7 @@ pub fn scan_lan_async(
     rx
 }
 
+/// Returns `true` only if any advertised identity/host string matches a Marantz audio receiver.
 pub fn is_marantz_match(
     name: &str,
     model: &str,
@@ -149,6 +159,7 @@ fn discover_marantz_devices() -> Vec<DiscoveredDevice> {
     devices
 }
 
+/// Sends UPnP `M-SEARCH` probes and enriches matching responders from their local device XML descriptor.
 fn discover_ssdp_entries() -> BTreeMap<String, MergedDevice> {
     let mut out: BTreeMap<String, MergedDevice> = BTreeMap::new();
     let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
@@ -206,6 +217,7 @@ fn discover_ssdp_entries() -> BTreeMap<String, MergedDevice> {
     out
 }
 
+/// Sends DNS-SD `PTR` and `.local` `A` multicast queries for AirPlay/HTTP/Spotify services.
 fn discover_mdns_entries() -> BTreeMap<String, MergedDevice> {
     let mut out: BTreeMap<String, MergedDevice> = BTreeMap::new();
     let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
@@ -263,6 +275,7 @@ fn discover_mdns_entries() -> BTreeMap<String, MergedDevice> {
     out
 }
 
+/// Builds an RFC 6762 mDNS standard query packet (`QU` unicast-response bit set).
 fn build_mdns_query(domain: &str, qtype: u16) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(64);
     pkt.extend_from_slice(&0u16.to_be_bytes()); // ID
@@ -292,6 +305,7 @@ struct ParsedMdnsPacket {
     host_hints: Vec<(String, String)>,
 }
 
+/// Decodes bounded DNS/mDNS `A`, `PTR`, and `SRV` records while guarding against pointer-loop bombs.
 fn parse_mdns_response(pkt: &[u8]) -> ParsedMdnsPacket {
     let mut out = ParsedMdnsPacket::default();
     if pkt.len() < 12 {
@@ -377,6 +391,7 @@ fn clean_service_instance(name: &str) -> String {
     stripped.trim().to_string()
 }
 
+/// Decodes an RFC 1035 label sequence with bounded pointer compression (`<= 16` jumps, `<= 64` labels).
 fn parse_dns_name(pkt: &[u8], start: usize) -> Option<(String, usize)> {
     let mut labels: Vec<String> = Vec::new();
     let mut pos = start;
@@ -430,6 +445,8 @@ fn extract_header(resp: &str, name: &str) -> String {
     String::new()
 }
 
+/// Validates that an SSDP `LOCATION` URL is plain `http://`, CRLF-free, matches the UDP sender IP,
+/// and targets a non-loopback RFC 1918 private or RFC 3927 link-local IPv4 address.
 fn validate_upnp_location(url: &str, sender_ip: IpAddr) -> Option<(SocketAddr, String)> {
     let without_scheme = url.trim().strip_prefix("http://")?;
     let (host_port, path) = match without_scheme.find('/') {

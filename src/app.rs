@@ -1,3 +1,9 @@
+//! Top-level GUI state, event routing, and layout panels for Marantz M-CR510 Control.
+//!
+//! Organizes the compact headerless controller into a fixed 246 px Left Deck (`Power`, `Connect`,
+//! scrolling `OLED`, rotary volume, transport, quick status), a tabbed Right Workspace (`SOURCES`,
+//! `TONE & EQ`, `FAVORITES`, `TIMERS`, `Setup`), and a collapsible bottom Telnet/HTTP Console drawer.
+
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
 
@@ -23,6 +29,7 @@ use crate::widgets::{
 };
 use crate::{CONSOLE_DRAWER_HEIGHT, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT};
 
+/// Primary tabs displayed across the top of the Right Workspace panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceTab {
     SourcesBrowse,
@@ -61,6 +68,7 @@ impl WorkspaceTab {
     }
 }
 
+/// Root `eframe::App` state holding receiver telemetry, UI drafts, and backend worker handles.
 pub struct MarantzApp {
     config: AppConfig,
     palette: HardwarePalette,
@@ -101,6 +109,9 @@ pub struct MarantzApp {
     log_auto_scroll: bool,
     play_pause_toggle: bool,
 
+    // Tracks which finish was last pushed to Win32 DWM titlebar attributes
+    applied_titlebar_theme: Option<ThemeKind>,
+
     // Optional automated screenshot capture
     screenshot_path: Option<String>,
     screenshot_frames: u32,
@@ -108,6 +119,7 @@ pub struct MarantzApp {
 }
 
 impl MarantzApp {
+    /// Loads saved preferences, configures fonts/palette/titlebar chrome, and spawns the background worker.
     pub fn new(cc: &eframe::CreationContext<'_>, opts: LaunchOptions) -> Self {
         let mut config = AppConfig::load();
         let active_theme = opts.theme_override.unwrap_or(config.theme);
@@ -116,6 +128,7 @@ impl MarantzApp {
         }
         let palette = HardwarePalette::from_kind(active_theme);
         palette.apply_to_ctx(&cc.egui_ctx);
+        crate::win_chrome::apply_window_theme(cc, &palette);
 
         let telnet = TelnetHandle::spawn(cc.egui_ctx.clone(), config.input_overrides.clone());
         let host_input = config.host.clone();
@@ -167,12 +180,14 @@ impl MarantzApp {
             raw_cmd_input: String::new(),
             log_auto_scroll: true,
             play_pause_toggle: false,
+            applied_titlebar_theme: None,
             screenshot_path: opts.screenshot_path,
             screenshot_frames: 0,
             screenshot_requested: false,
         }
     }
 
+    /// Drains asynchronous connection, state, and log events sent by the background worker thread.
     fn poll_backend(&mut self) {
         for ev in self.telnet.poll_events() {
             match ev {
@@ -239,6 +254,7 @@ impl MarantzApp {
         self.telnet.send(ClientAction::Connect { host, port });
     }
 
+    /// Toggles the bottom Console drawer and grows/shrinks the native viewport height symmetrically.
     fn toggle_console(&mut self, ctx: &egui::Context) {
         self.console_open = !self.console_open;
         let cur = ctx
@@ -253,6 +269,7 @@ impl MarantzApp {
         ctx.request_repaint();
     }
 
+    /// Handles global keyboard shortcuts (`F12`/`Ctrl+`` console toggle; `+`/`-`/`M`/`Space` when not typing).
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let wants_text = ctx.wants_keyboard_input();
         let mut toggle_drawer = false;
@@ -295,6 +312,7 @@ impl MarantzApp {
         }
     }
 
+    /// Renders the Left Deck: Power/Connect buttons, scrolling OLED display, rotary knob, transport, and quick status.
     fn render_left_deck(&mut self, ui: &mut egui::Ui) {
         self.palette.panel_frame().show(ui, |ui| {
             ui.set_min_width(230.0);
@@ -569,6 +587,7 @@ impl MarantzApp {
         });
     }
 
+    /// Renders the Right Workspace: tab bar (`SOURCES`, `TONE & EQ`, `FAVORITES`, `TIMERS`) + `Setup` and active tab body.
     fn render_right_workspace(&mut self, ui: &mut egui::Ui) {
         self.palette.panel_frame().show(ui, |ui| {
             // Equal-width workspace tab bar (4 main tabs) + Setup button
@@ -1536,6 +1555,7 @@ impl MarantzApp {
         }
     }
 
+    /// Renders the persistent bottom status bar (`^ CONSOLE`, log/error preview, version, link badge) and expandable log drawer.
     fn render_console_drawer(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("console_drawer")
             .frame(
@@ -1742,6 +1762,7 @@ impl MarantzApp {
             });
     }
 
+    /// Renders the floating Setup & Preferences modal (IP/Port connection, Scan LAN, Finish, Demo, Soft Limit, `SI` aliases).
     fn render_setup_window(&mut self, ctx: &egui::Context) {
         if !self.show_setup {
             return;
@@ -2025,6 +2046,7 @@ impl MarantzApp {
         self.show_setup = open;
     }
 
+    /// Renders the Marantz-only LAN discovery modal listing mDNS and SSDP/UPnP scan results.
     fn render_discovery_window(&mut self, ctx: &egui::Context) {
         if !self.show_discovery {
             return;
@@ -2108,7 +2130,12 @@ impl MarantzApp {
 }
 
 impl eframe::App for MarantzApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.applied_titlebar_theme != Some(self.config.theme) {
+            crate::win_chrome::apply_window_theme(frame, &self.palette);
+            self.applied_titlebar_theme = Some(self.config.theme);
+        }
+
         self.poll_backend();
         self.handle_shortcuts(ctx);
 
@@ -2168,6 +2195,7 @@ impl eframe::App for MarantzApp {
     }
 }
 
+/// Encodes an `egui::ColorImage` as a top-down 32-bit BGRA Windows BMP for `--screenshot` automation.
 fn save_color_image_bmp(path: &str, image: &egui::ColorImage) -> std::io::Result<()> {
     use std::io::Write;
     let w = u32::try_from(image.width())

@@ -1,3 +1,9 @@
+//! Entry point and native desktop shell configuration for Marantz M-CR510 Control.
+//!
+//! Configures the Windows GUI subsystem, parses optional CLI testing/automation flags, loads
+//! native Windows system fonts (`Bahnschrift` + `Consolas`), embeds the procedural Marantz dial
+//! window icon, and launches the `eframe` event loop.
+
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
@@ -8,6 +14,7 @@ mod protocol;
 mod telnet;
 mod theme;
 mod widgets;
+mod win_chrome;
 
 use std::env;
 use std::fs;
@@ -90,10 +97,15 @@ fn load_industrial_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// Default main viewport width in logical pixels (compact mini-controller footprint).
 pub const DEFAULT_WINDOW_WIDTH: f32 = 820.0;
+/// Default main viewport height when the bottom Console drawer is collapsed.
 pub const DEFAULT_WINDOW_HEIGHT: f32 = 508.0;
+/// Extra vertical viewport height added/subtracted when expanding or collapsing the Console drawer.
 pub const CONSOLE_DRAWER_HEIGHT: f32 = 210.0;
+/// Minimum resizable width ensuring the 4 workspace tabs + Setup button never clip.
 pub const MIN_WINDOW_WIDTH: f32 = 760.0;
+/// Minimum resizable height preserving a scrollbar-free Left Deck and workspace tabs.
 pub const MIN_WINDOW_HEIGHT: f32 = 496.0;
 
 fn main() -> eframe::Result<()> {
@@ -107,6 +119,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title(format!("Marantz M-CR510 Control · v{}", env!("APP_VERSION_SHORT")))
+            .with_icon(Arc::new(win_chrome::app_icon_data()))
             .with_inner_size([DEFAULT_WINDOW_WIDTH, initial_height])
             .with_min_inner_size([MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT]),
         ..Default::default()

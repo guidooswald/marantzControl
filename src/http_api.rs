@@ -1,3 +1,12 @@
+//! Zero-dependency HTTP/1.0 XML client for the Marantz M-CR510 embedded GoAhead-Webs server.
+//!
+//! Why raw `HTTP/1.0` with `Connection: close`?
+//! The M-CR510's legacy GoAhead-Webs daemon stalls keep-alive HTTP/1.1 clients on certain endpoints
+//! and suppresses rich metadata (`Now Playing`, artist, stream info) over Telnet `NSE` frames while
+//! streaming. Polling `/goform/formNetAudio_StatusXml.xml` and `/goform/AppCommand.xml` (`POST`)
+//! keeps OSD metadata live, and `/goform/formiPhoneAppFavorite_Call.xml?XX` triggers reliable
+//! Favorite preset playback.
+
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
@@ -9,6 +18,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(700);
 const READ_TIMEOUT: Duration = Duration::from_millis(1200);
 const WRITE_TIMEOUT: Duration = Duration::from_millis(1200);
 
+/// Parsed 9-line OSD table plus playback transport flags extracted from receiver XML endpoints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpOsdResult {
     pub lines: [NseLine; 9],
@@ -28,6 +38,7 @@ impl Default for HttpOsdResult {
     }
 }
 
+/// Issues a bounded `HTTP/1.0 GET` to the receiver on port `80` after validating host and path tokens.
 pub fn http10_get(host: &str, path: &str) -> Result<(u16, String), String> {
     let clean_host = host.trim();
     validate_http_token(clean_host, false)?;
@@ -38,6 +49,7 @@ pub fn http10_get(host: &str, path: &str) -> Result<(u16, String), String> {
     send_http10(clean_host, req.as_bytes())
 }
 
+/// Issues a bounded `HTTP/1.0 POST` with a `text/xml` body to port `80`.
 pub fn http10_post_xml(host: &str, path: &str, xml_body: &str) -> Result<(u16, String), String> {
     let clean_host = host.trim();
     validate_http_token(clean_host, false)?;
@@ -53,6 +65,7 @@ pub fn http10_post_xml(host: &str, path: &str, xml_body: &str) -> Result<(u16, S
     send_http10(clean_host, &payload)
 }
 
+/// Rejects CR/LF, control characters, and whitespace in HTTP host/path arguments to prevent request smuggling.
 fn validate_http_token(value: &str, allow_slash: bool) -> Result<(), String> {
     if value.is_empty() {
         return Err("Empty HTTP host or path".to_string());
@@ -72,6 +85,7 @@ fn validate_http_token(value: &str, allow_slash: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Sends an `HTTP/1.0` request over a short-timeout TCP stream, capping responses at `256 KiB`.
 fn send_http10(host: &str, request: &[u8]) -> Result<(u16, String), String> {
     let target = format!("{host}:{HTTP_PORT}");
     let addrs: Vec<SocketAddr> = target
@@ -138,6 +152,7 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, String), String> {
     Ok((status, body.to_string()))
 }
 
+/// Fetches the receiver's live OSD state via `formNetAudio_StatusXml.xml`, falling back to `AppCommand.xml`.
 pub fn fetch_osd(host: &str) -> Result<HttpOsdResult, String> {
     let status_res = http10_get(host, "/goform/formNetAudio_StatusXml.xml");
     let mut primary_err: Option<String> = None;
@@ -181,6 +196,7 @@ fn fetch_app_command_net_audio(host: &str) -> Result<HttpOsdResult, String> {
     Ok(parse_app_command_net_audio_xml(&body))
 }
 
+/// Recalls Favorite preset slot `1..=50` over HTTP (`formiPhoneAppFavorite_Call.xml`), which wakes Internet Radio reliably.
 pub fn recall_favorite(host: &str, slot: u8) -> Result<String, String> {
     let clamped = slot.clamp(1, 50);
     let path = format!("/goform/formiPhoneAppFavorite_Call.xml?{clamped:02}");
@@ -191,6 +207,7 @@ pub fn recall_favorite(host: &str, slot: u8) -> Result<String, String> {
     Ok(format!("HTTP {code} {path}"))
 }
 
+/// Parses `<item><chFlag>...<szLine>...</item>` returned by `/goform/formNetAudio_StatusXml.xml`.
 pub fn parse_net_audio_status_xml(xml: &str) -> HttpOsdResult {
     let mut out = HttpOsdResult::default();
     let flags = extract_block(xml, "<chFlag>", "</chFlag>")
@@ -221,6 +238,7 @@ pub fn parse_net_audio_status_xml(xml: &str) -> HttpOsdResult {
     out
 }
 
+/// Parses `/goform/AppCommand.xml` (`GetNetAudioStatus`) responses covering both browse lists and playing screens.
 pub fn parse_app_command_net_audio_xml(xml: &str) -> HttpOsdResult {
     let mut out = HttpOsdResult::default();
     let cmd_type = extract_simple_tag(xml, "type")
@@ -342,11 +360,13 @@ fn extract_attr(tag_head: &str, attr: &str) -> Option<String> {
     None
 }
 
+/// Normalizes receiver metadata by unescaping multi-pass XML/HTML entities and repairing UTF-8-as-Windows-1252 mojibake.
 pub fn decode_receiver_text(input: &str) -> String {
     let unescaped = unescape_xml(input);
     repair_utf8_mojibake(&unescaped)
 }
 
+/// Repairs UTF-8 byte sequences that a station or firmware decoded as Latin-1 / Windows-1252 (e.g. `CÃ©lina` -> `Célina`).
 fn repair_utf8_mojibake(input: &str) -> String {
     if input.is_ascii() {
         return input.to_string();
@@ -430,6 +450,7 @@ fn char_to_cp1252_byte(ch: char) -> Option<u8> {
     }
 }
 
+/// Iteratively unescapes XML and HTML entities (up to 3 passes for GoAhead double-escaped `&amp;apos;`).
 pub fn unescape_xml(input: &str) -> String {
     let mut current = input.to_string();
     for _ in 0..3 {

@@ -1,7 +1,13 @@
+//! Industrial Hi-Fi color palettes and `egui` visual skinning.
+//!
+//! Defines the two switchable Marantz chassis finishes (**Anodized Graphite** and
+//! **Champagne Silver**) and translates them into `egui::Visuals` and recessed bezel frames.
+
 use eframe::egui::{self, Color32, CornerRadius, Margin, Stroke, Visuals};
 
 use crate::config::ThemeKind;
 
+/// Complete semantic color sheet for one hardware chassis finish.
 #[derive(Debug, Clone, Copy)]
 pub struct HardwarePalette {
     pub is_dark: bool,
@@ -31,6 +37,7 @@ pub struct HardwarePalette {
 }
 
 impl HardwarePalette {
+    /// Builds the palette matching the requested hardware chassis finish.
     pub fn from_kind(kind: ThemeKind) -> Self {
         match kind {
             ThemeKind::Graphite => Self {
@@ -88,6 +95,7 @@ impl HardwarePalette {
         }
     }
 
+    /// Applies palette colors and sharp `3 px` machined geometry across `egui` dark/light styles.
     pub fn apply_to_ctx(&self, ctx: &egui::Context) {
         let target_theme = if self.is_dark {
             egui::Theme::Dark
@@ -149,11 +157,13 @@ impl HardwarePalette {
         style.spacing.item_spacing = egui::vec2(6.0, 4.0);
         style.spacing.button_padding = egui::vec2(8.0, 4.0);
 
+        // Sync both Dark and Light internal egui style slots so theme flips never flash stale colors.
         ctx.set_style_of(egui::Theme::Dark, style.clone());
         ctx.set_style_of(egui::Theme::Light, style.clone());
         ctx.set_style(style);
     }
 
+    /// Outer deck container frame (`1 px` hairline aluminum seam).
     pub fn panel_frame(&self) -> egui::Frame {
         egui::Frame::new()
             .fill(self.deck_panel)
@@ -162,6 +172,7 @@ impl HardwarePalette {
             .inner_margin(Margin::same(8))
     }
 
+    /// Recessed interior well frame for faders, navigation clusters, and status pills.
     pub fn well_frame(&self) -> egui::Frame {
         egui::Frame::new()
             .fill(self.inset_well)

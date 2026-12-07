@@ -1,3 +1,8 @@
+//! Persistent user preferences with automatic portable-mode detection.
+//!
+//! Preferences are loaded from `marantz-cr510.json` next to the executable if that file exists
+//! (USB/portable mode), or otherwise from `%APPDATA%\MarantzCR510\config.json`.
+
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -7,22 +12,33 @@ use serde::{Deserialize, Serialize};
 
 use crate::protocol::InputCodeMap;
 
+/// Selectable hardware front-panel finish applied to both the egui canvas and Win32 titlebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ThemeKind {
+    /// Dark anodized brushed aluminum finish (`#161513`) with champagne brass highlights.
     #[default]
     Graphite,
+    /// Warm brushed silver aluminum finish (`#E7E3DB`) with bronze accents.
     Silver,
 }
 
+/// User configuration persisted locally as formatted JSON.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    /// Last entered receiver IPv4 address or LAN hostname (not auto-dialed on launch).
     pub host: String,
+    /// Telnet control port on the receiver (standard Marantz port is `23`).
     pub port: u16,
+    /// MRU list of previously connected receiver hosts (capped at 6 entries).
     pub recent_hosts: Vec<String>,
+    /// Active hardware chassis finish (`Graphite` or `Silver`).
     pub theme: ThemeKind,
+    /// Visual safety marker on the master rotary volume ring (`10..=60`).
     pub volume_soft_limit: u8,
+    /// Optional user-defined display labels overriding unit Favorite slots `1..=50`.
     pub favorite_labels: BTreeMap<u8, String>,
+    /// Customizable `SI...` input source wire codes for firmware alias differences.
     pub input_overrides: InputCodeMap,
 }
 
@@ -41,6 +57,7 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Resolves the active configuration path (portable sidecar JSON if present, else `%APPDATA%`).
     pub fn config_path() -> PathBuf {
         if let Ok(exe_path) = env::current_exe()
             && let Some(dir) = exe_path.parent()
@@ -58,6 +75,7 @@ impl AppConfig {
         PathBuf::from("marantz-cr510.json")
     }
 
+    /// Loads configuration from disk, falling back to safe defaults on missing or invalid JSON.
     pub fn load() -> Self {
         let path = Self::config_path();
         if let Ok(raw) = fs::read_to_string(&path)
@@ -68,6 +86,7 @@ impl AppConfig {
         Self::default()
     }
 
+    /// Persists the current configuration atomically enough for desktop preferences.
     pub fn save(&self) {
         let path = Self::config_path();
         if let Some(parent) = path.parent() {
@@ -78,6 +97,7 @@ impl AppConfig {
         }
     }
 
+    /// Prepends a unique host to the MRU dropdown list, keeping the 6 most recent targets.
     pub fn push_recent_host(&mut self, host: &str) {
         let h = host.trim().to_string();
         if h.is_empty() {

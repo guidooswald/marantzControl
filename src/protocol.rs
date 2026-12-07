@@ -1,5 +1,13 @@
+//! Marantz M-CR510 serial/Telnet wire protocol parser, state model, and command formatters.
+//!
+//! All Telnet commands and asynchronous status events on TCP port `23` are ASCII frames terminated
+//! by `'\r'` (with optional `'\n'` noise on some responses). Exceptions are `NSE0..NSE8` /
+//! `NSA0..NSA8` OSD lines, which can carry a leading BridgeCo binary attribute byte (`< 0x20`)
+//! right after the line digit, followed by UTF-8 text.
+
 use serde::{Deserialize, Serialize};
 
+/// Mains/standby power state reported by `PWON` / `PWSTANDBY`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PowerState {
     #[default]
@@ -8,6 +16,7 @@ pub enum PowerState {
     Standby,
 }
 
+/// Logical receiver input sources supported by the M-CR510.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum InputSource {
     InternetRadio,
@@ -23,6 +32,7 @@ pub enum InputSource {
 }
 
 impl InputSource {
+    /// Returns the fixed 9-item input matrix displayed on the Sources tab.
     pub fn all_standard() -> &'static [InputSource] {
         &[
             InputSource::InternetRadio,
@@ -67,6 +77,7 @@ impl InputSource {
         }
     }
 
+    /// Formats the `SI<CODE>` Telnet command using user-overridable aliases and strips CR/LF to prevent command injection.
     pub fn to_wire_command(&self, map: &InputCodeMap) -> String {
         let code = match self {
             InputSource::InternetRadio => &map.internet_radio,
@@ -88,6 +99,7 @@ impl InputSource {
         format!("SI{clean}")
     }
 
+    /// Parses a wire `SI...` suffix (matching both custom user aliases and known firmware synonyms).
     pub fn from_wire_code(raw: &str, map: &InputCodeMap) -> Self {
         let norm = raw.trim().to_ascii_uppercase();
         if norm == map.internet_radio.trim().to_ascii_uppercase()
@@ -139,6 +151,7 @@ impl InputSource {
     }
 }
 
+/// User-configurable `SI` command parameters in case a regional M-CR510 firmware expects an alias.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InputCodeMap {
@@ -396,15 +409,22 @@ impl NavCommand {
     }
 }
 
+/// Parsed line from an `NSE0..NSE8` / `NSA0..NSA8` Telnet frame or HTTP XML OSD snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NseLine {
+    /// Decoded UTF-8 display text (XML/HTML entities and mojibake repaired).
     pub text: String,
+    /// True when the receiver's active selection cursor rests on this line.
     pub is_cursor: bool,
+    /// True for playable items (`*` prefix in the OSD browser).
     pub is_playable: bool,
+    /// True for navigable folders (`+` prefix in the OSD browser).
     pub is_directory: bool,
+    /// True when the BridgeCo Picture flag (`0x80`) is set on the item.
     pub has_picture: bool,
 }
 
+/// Alarm/schedule payload for M-CR510 `TSONCE` and `TSEVERY` timers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimerSchedule {
     pub enabled: bool,
@@ -469,6 +489,7 @@ impl TimerSchedule {
     }
 }
 
+/// Complete live snapshot of the M-CR510 state reconstructed from Telnet and HTTP telemetry.
 #[derive(Debug, Clone)]
 pub struct ReceiverState {
     pub power: PowerState,
@@ -527,14 +548,17 @@ impl Default for ReceiverState {
 }
 
 impl ReceiverState {
+    /// Returns `true` if at least one of the 9 OSD lines holds non-empty text.
     pub fn has_any_osd_text(&self) -> bool {
         self.nse_lines.iter().any(|l| !l.text.is_empty())
     }
 
+    /// Replaces the current 9-line OSD table (typically from a cleaner HTTP XML poll).
     pub fn apply_osd_lines(&mut self, lines: [NseLine; 9]) {
         self.nse_lines = lines;
     }
 
+    /// Parses one raw CR-delimited Telnet payload (`'\r'` already stripped) and updates receiver state.
     pub fn apply_raw_frame(&mut self, raw: &[u8]) {
         // Strip leading CR/LF bytes
         let mut start = 0;
@@ -814,6 +838,7 @@ impl ReceiverState {
     }
 }
 
+/// Parses Marantz volume integers: 2 digits = whole dB step (`34` -> `34.0`), 3 digits = half-step (`345` -> `34.5`).
 fn parse_volume_token(token: &str) -> Option<f32> {
     let digits: String = token
         .trim()
@@ -831,6 +856,7 @@ fn parse_volume_token(token: &str) -> Option<f32> {
     }
 }
 
+/// Decodes a single `NSE<d>` / `NSA<d>` BridgeCo frame including its optional `< 0x20` flag byte.
 fn parse_nse_line(idx: usize, slice: &[u8]) -> NseLine {
     // Format: "NSE"/"NSA" + digit + [optional binary flag byte < 0x20] + UTF-8 text + optional \0 padding
     let (flag, text_bytes) = if slice.len() > 4 && slice[4] < 0x20 {
@@ -868,6 +894,7 @@ fn parse_nse_line(idx: usize, slice: &[u8]) -> NseLine {
     }
 }
 
+/// Parses `P0700-P0830 FV01` or `P0700-P0830 AU` schedule strings into `TimerSchedule`.
 fn parse_timer_payload(rest: &str, target: &mut TimerSchedule) {
     // Expected: P0700-P0830 FV01 or P0700-P0830 AU
     let parts: Vec<&str> = rest.split_whitespace().collect();
@@ -908,25 +935,30 @@ fn parse_timer_payload(rest: &str, target: &mut TimerSchedule) {
     }
 }
 
+/// Formats absolute master volume (`MV00`..`MV98`).
 pub fn format_volume_command(level: u8) -> String {
     format!("MV{:02}", level.min(98))
 }
 
+/// Encodes bipolar bass boost (`-10..=+10 dB`) onto the M-CR510 `40..=60` centered scale (`50 == 0 dB`).
 pub fn format_bass_command(db: i8) -> String {
     let val = (50 + db.clamp(-10, 10) as i32) as u8;
     format!("PSBAS {:02}", val)
 }
 
+/// Encodes bipolar treble cut/boost (`-10..=+10 dB`) onto the `40..=60` centered scale.
 pub fn format_treble_command(db: i8) -> String {
     let val = (50 + db.clamp(-10, 10) as i32) as u8;
     format!("PSTRE {:02}", val)
 }
 
+/// Encodes stereo balance (`-6..=+6`) onto the `44..=56` centered scale (`50 == center`).
 pub fn format_balance_command(bal: i8) -> String {
     let val = (50 + bal.clamp(-6, 6) as i32) as u8;
     format!("PSBAL {:02}", val)
 }
 
+/// Formats `SLPOFF` or `SLP<MMM>` (`1..=120` minutes).
 pub fn format_sleep_command(minutes: Option<u16>) -> String {
     match minutes {
         None | Some(0) => "SLPOFF".to_string(),
@@ -934,18 +966,24 @@ pub fn format_sleep_command(minutes: Option<u16>) -> String {
     }
 }
 
+/// Formats Telnet fallback favorite recall (`FV 01`..`FV 50`).
 pub fn format_favorite_recall(slot: u8) -> String {
     format!("FV {:02}", slot.clamp(1, 50))
 }
 
+/// Formats favorite slot overwrite (`FVMEM 01`..`FVMEM 50`).
 pub fn format_favorite_store(slot: u8) -> String {
     format!("FVMEM {:02}", slot.clamp(1, 50))
 }
 
+/// Formats favorite slot deletion (`FVDEL 01`..`FVDEL 50`).
 pub fn format_favorite_delete(slot: u8) -> String {
     format!("FVDEL {:02}", slot.clamp(1, 50))
 }
 
+/// Initial query burst dispatched upon connecting or clicking `Sync`.
+///
+/// Intentionally omits `CLK?` so connecting does not switch the M-CR510 front OLED to clock mode.
 pub fn initial_query_commands() -> Vec<String> {
     vec![
         "PW?".to_string(),

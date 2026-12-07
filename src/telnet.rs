@@ -1,3 +1,10 @@
+//! Background networking & simulator worker communicating over TCP port `23` (Telnet) and port `80` (HTTP XML).
+//!
+//! Keeps all socket I/O off the UI thread, enforces strict manual connection semantics (never auto-dials
+//! at startup or reconnects unprompted), spaces Telnet transmissions by `>= 60 ms` to avoid overwhelming
+//! the M-CR510's embedded CPU, coalesces rapid volume-knob drags, caps RX buffering at `64 KiB`, and
+//! hosts an offline demo simulator for testing without hardware.
+
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -11,8 +18,10 @@ use crate::protocol::{
     format_volume_command, initial_query_commands,
 };
 
+/// Defensive cap on unterminated Telnet RX data before dropping the socket (`64 KiB`).
 const MAX_TELNET_RX_BUF: usize = 65_536;
 
+/// Traffic direction tag attached to entries in the slide-out Console log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogDirection {
     Tx,
@@ -20,6 +29,7 @@ pub enum LogDirection {
     Sys,
 }
 
+/// Timestamped wire/status message displayed in the Console preview and log drawer.
 #[derive(Debug, Clone)]
 pub struct LogEntry {
     pub timestamp: String,
@@ -27,6 +37,7 @@ pub struct LogEntry {
     pub text: String,
 }
 
+/// Asynchronous commands dispatched from the UI thread to the background worker.
 #[derive(Debug, Clone)]
 pub enum ClientAction {
     Connect {
@@ -43,6 +54,7 @@ pub enum ClientAction {
     UpdateInputMap(InputCodeMap),
 }
 
+/// Events pushed from the background worker back to the UI thread (`egui::Context::request_repaint`).
 #[derive(Debug, Clone)]
 pub enum TelnetEvent {
     Connected(String),
@@ -52,12 +64,14 @@ pub enum TelnetEvent {
     Log(LogEntry),
 }
 
+/// Non-blocking handle held by [`crate::app::MarantzApp`] to talk to the background worker thread.
 pub struct TelnetHandle {
     tx: Sender<ClientAction>,
     rx: Receiver<TelnetEvent>,
 }
 
 impl TelnetHandle {
+    /// Spawns the dedicated networking/demo worker thread and returns its MPSC command/event handle.
     pub fn spawn(egui_ctx: eframe::egui::Context, initial_map: InputCodeMap) -> Self {
         let (action_tx, action_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
@@ -90,6 +104,7 @@ struct WorkerConn {
     rx_buf: Vec<u8>,
 }
 
+/// Lightweight stateful M-CR510 protocol emulator used when `--demo` or Setup -> Demo is active.
 struct DemoSim {
     cursor_idx: usize,
 }
@@ -363,6 +378,7 @@ impl DemoSim {
     }
 }
 
+/// Single-threaded event loop driving command spacing, TCP CR-frame parsing, HTTP OSD sync, and Demo mode.
 fn worker_loop(
     action_rx: Receiver<ClientAction>,
     event_tx: Sender<TelnetEvent>,
@@ -694,6 +710,10 @@ fn worker_loop(
     }
 }
 
+/// Polls the M-CR510's HTTP/1.0 XML endpoints to refresh OSD text and Repeat/Shuffle modes.
+///
+/// Once HTTP OSD succeeds (`http_osd_active = true`), blank Telnet `NSE` frames are ignored so
+/// empty Telnet echoes cannot overwrite active radio metadata. Falls back to `NSE` if HTTP fails.
 fn sync_http_osd(
     host: &str,
     state: &mut ReceiverState,
@@ -751,6 +771,7 @@ fn sync_http_osd(
     }
 }
 
+/// Detects empty/whitespace-only Telnet `NSE`/`NSA` frames so they don't clobber rich HTTP OSD text.
 fn is_blank_nse_or_nsa_frame(payload: &[u8]) -> bool {
     let mut start = 0;
     while start < payload.len() && payload[start] == b'\n' {
@@ -774,6 +795,7 @@ fn is_blank_nse_or_nsa_frame(payload: &[u8]) -> bool {
         .all(|&b| b == b' ' || b == b'\t' || b == b'\r' || b == b'\n')
 }
 
+/// Opens a TCP connection to the receiver's Telnet port with short non-stalling read/write timeouts.
 fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, String> {
     let target = format!("{}:{port}", host.trim());
     let addrs: Vec<SocketAddr> = target
