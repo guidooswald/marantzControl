@@ -2,6 +2,8 @@
 
 A standalone, single-file native Windows controller for the **Marantz M-CR510 (Melody Stream)** over TCP Port 23 (Telnet) and Port 80 (HTTP/1.0 XML).
 
+**Install on Windows:** [Get marantzControl from the Microsoft Store](https://apps.microsoft.com/store/detail/9NQHKH5X6Z0K?cid=DevShareMCLPCS)
+
 ![Marantz M-CR510 Control — Sources & OSD Browser (Anodized Graphite)](docs/screenshots/sources-graphite.png)
 
 ## Versioning
@@ -83,7 +85,9 @@ The single executable is generated at `target\release\marantz-cr510.exe`.
 
 ## Microsoft Store Installer (MSIX)
 
-To package a Microsoft Store-ready `.msix` installer (requires the Windows 10/11 SDK `makeappx.exe`):
+Available on the **[Microsoft Store](https://apps.microsoft.com/store/detail/9NQHKH5X6Z0K?cid=DevShareMCLPCS)**.
+
+To package a Microsoft Store-ready `.msix` installer from source (requires the Windows 10/11 SDK `makeappx.exe`):
 
 ```powershell
 .\store\build-msix.ps1 `
