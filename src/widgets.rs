@@ -43,7 +43,7 @@ pub fn status_led(painter: &egui::Painter, center: Pos2, radius: f32, color: Col
     }
 }
 
-fn fit_text_to_width(
+pub fn fit_text_to_width(
     painter: &egui::Painter,
     text: &str,
     font: &FontId,
@@ -359,7 +359,7 @@ pub fn oled_display(
     connected: bool,
     demo_mode: bool,
 ) {
-    let desired = Vec2::new(ui.available_width(), 106.0);
+    let desired = Vec2::new(ui.available_width(), 78.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
 
@@ -379,8 +379,8 @@ pub fn oled_display(
         Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 16)),
     );
 
-    let pad_x = rect.left() + 11.0;
-    let right_x = rect.right() - 11.0;
+    let pad_x = rect.left() + 9.0;
+    let right_x = rect.right() - 9.0;
 
     let mut badges: Vec<(&str, Color32)> = Vec::new();
     if demo_mode {
@@ -402,23 +402,23 @@ pub fn oled_display(
     }
 
     let mut bx = pad_x;
-    let by = rect.top() + 12.0;
+    let by = rect.top() + 9.5;
     for (tag, col) in badges.iter().take(4) {
         let galley = painter.layout_no_wrap(
             tag.to_ascii_uppercase(),
-            FontId::new(9.5, FontFamily::Monospace),
+            FontId::new(8.5, FontFamily::Monospace),
             *col,
         );
-        let w = galley.size().x + 8.0;
-        let b_rect = Rect::from_min_size(Pos2::new(bx, by - 7.0), Vec2::new(w, 14.0));
+        let w = galley.size().x + 6.0;
+        let b_rect = Rect::from_min_size(Pos2::new(bx, by - 6.0), Vec2::new(w, 12.0));
         painter.rect_stroke(
             b_rect,
             CornerRadius::same(2),
             Stroke::new(1.0_f32, col.gamma_multiply(0.55)),
             StrokeKind::Inside,
         );
-        painter.galley(Pos2::new(bx + 4.0, by - 5.5), galley, *col);
-        bx += w + 5.0;
+        painter.galley(Pos2::new(bx + 3.0, by - 4.5), galley, *col);
+        bx += w + 4.0;
     }
 
     if let Some(mins) = state.sleep_minutes
@@ -428,7 +428,7 @@ pub fn oled_display(
             Pos2::new(right_x, by),
             Align2::RIGHT_CENTER,
             format!("SLP {mins}m"),
-            FontId::new(9.5, FontFamily::Monospace),
+            FontId::new(8.5, FontFamily::Monospace),
             palette.accent_amber,
         );
     }
@@ -492,24 +492,24 @@ pub fn oled_display(
     };
 
     painter.text(
-        Pos2::new(pad_x, rect.top() + 36.0),
+        Pos2::new(pad_x, rect.top() + 27.0),
         Align2::LEFT_CENTER,
-        truncate_oled(&line0, 32),
-        FontId::new(11.5, FontFamily::Monospace),
+        truncate_oled(&line0, 26),
+        FontId::new(10.0, FontFamily::Monospace),
         palette.oled_dim,
     );
     painter.text(
-        Pos2::new(pad_x, rect.top() + 60.0),
+        Pos2::new(pad_x, rect.top() + 45.5),
         Align2::LEFT_CENTER,
-        truncate_oled(&line1, 29),
-        FontId::new(14.5, FontFamily::Monospace),
+        truncate_oled(&line1, 23),
+        FontId::new(12.5, FontFamily::Monospace),
         palette.oled_text,
     );
     painter.text(
-        Pos2::new(pad_x, rect.top() + 85.0),
+        Pos2::new(pad_x, rect.top() + 64.5),
         Align2::LEFT_CENTER,
-        truncate_oled(&line2, 34),
-        FontId::new(11.5, FontFamily::Monospace),
+        truncate_oled(&line2, 27),
+        FontId::new(10.0, FontFamily::Monospace),
         palette.oled_dim,
     );
 }
@@ -534,7 +534,7 @@ pub fn rotary_volume_knob(
     muted: bool,
     enabled: bool,
 ) -> Option<u8> {
-    let size = Vec2::splat(164.0);
+    let size = Vec2::splat(110.0);
     let sense = if enabled {
         Sense::click_and_drag()
     } else {
@@ -583,8 +583,8 @@ pub fn rotary_volume_knob(
         let ang = (start_deg + sweep_deg * t).to_radians();
         let dir = Vec2::new(ang.cos(), ang.sin());
         let is_major = i % 5 == 0;
-        let r_in = if is_major { 68.0 } else { 71.0 };
-        let r_out = 76.0;
+        let r_in = if is_major { 43.5 } else { 46.0 };
+        let r_out = 50.0;
         let active_tick = t <= norm + 0.005;
         let col = if !enabled {
             palette.text_muted.gamma_multiply(0.35)
@@ -607,7 +607,7 @@ pub fn rotary_volume_knob(
         );
     }
 
-    let arc_r = 62.5;
+    let arc_r = 40.0;
     let steps = 48usize;
     let bg_pts: Vec<Pos2> = (0..=steps)
         .map(|i| {
@@ -616,7 +616,7 @@ pub fn rotary_volume_knob(
             center + Vec2::new(a.cos(), a.sin()) * arc_r
         })
         .collect();
-    painter.add(Shape::line(bg_pts, Stroke::new(2.5_f32, palette.inset_well)));
+    painter.add(Shape::line(bg_pts, Stroke::new(2.0_f32, palette.inset_well)));
 
     let active_steps = ((steps as f32 * norm).round() as usize).max(1);
     if enabled && norm > 0.005 {
@@ -632,14 +632,14 @@ pub fn rotary_volume_knob(
         } else {
             palette.accent_brass
         };
-        painter.add(Shape::line(act_pts, Stroke::new(2.5_f32, arc_col)));
+        painter.add(Shape::line(act_pts, Stroke::new(2.0_f32, arc_col)));
     }
 
-    let knob_r = 54.0;
-    painter.circle_filled(center + Vec2::new(0.0, 2.0), knob_r + 1.5, palette.knob_rim_dark);
+    let knob_r = 34.0;
+    painter.circle_filled(center + Vec2::new(0.0, 1.5), knob_r + 1.5, palette.knob_rim_dark);
     painter.circle_filled(center, knob_r, palette.knob_body);
     painter.circle_stroke(center, knob_r, Stroke::new(1.2_f32, palette.knob_rim_light));
-    painter.circle_stroke(center, knob_r - 3.5, Stroke::new(1.0_f32, palette.border_subtle));
+    painter.circle_stroke(center, knob_r - 3.0, Stroke::new(1.0_f32, palette.border_subtle));
 
     let ptr_ang = (start_deg + sweep_deg * norm).to_radians();
     let ptr_dir = Vec2::new(ptr_ang.cos(), ptr_ang.sin());
@@ -651,8 +651,8 @@ pub fn rotary_volume_knob(
         palette.accent_amber
     };
     painter.line_segment(
-        [center + ptr_dir * 34.0, center + ptr_dir * (knob_r - 5.0)],
-        Stroke::new(2.4_f32, ptr_col),
+        [center + ptr_dir * 21.0, center + ptr_dir * (knob_r - 4.0)],
+        Stroke::new(2.0_f32, ptr_col),
     );
 
     let readout = if muted {
@@ -668,34 +668,34 @@ pub fn rotary_volume_knob(
         palette.text_primary
     };
     painter.text(
-        center - Vec2::new(0.0, 4.0),
+        center - Vec2::new(0.0, 3.5),
         Align2::CENTER_CENTER,
         readout,
-        FontId::new(22.0, FontFamily::Monospace),
+        FontId::new(17.0, FontFamily::Monospace),
         readout_col,
     );
     painter.text(
-        center + Vec2::new(0.0, 16.0),
+        center + Vec2::new(0.0, 11.5),
         Align2::CENTER_CENTER,
         format!("/ {}", max_volume.round() as u8),
-        FontId::new(10.0, FontFamily::Monospace),
+        FontId::new(8.5, FontFamily::Monospace),
         palette.text_muted,
     );
 
     let left_ang = (start_deg - 10.0).to_radians();
     let right_ang = (start_deg + sweep_deg + 10.0).to_radians();
     painter.text(
-        center + Vec2::new(left_ang.cos(), left_ang.sin()) * 73.0,
+        center + Vec2::new(left_ang.cos(), left_ang.sin()) * 48.0,
         Align2::CENTER_CENTER,
         "MIN",
-        FontId::new(8.5, FontFamily::Monospace),
+        FontId::new(7.5, FontFamily::Monospace),
         palette.text_muted,
     );
     painter.text(
-        center + Vec2::new(right_ang.cos(), right_ang.sin()) * 73.0,
+        center + Vec2::new(right_ang.cos(), right_ang.sin()) * 48.0,
         Align2::CENTER_CENTER,
         "MAX",
-        FontId::new(8.5, FontFamily::Monospace),
+        FontId::new(7.5, FontFamily::Monospace),
         palette.text_muted,
     );
 
@@ -710,7 +710,7 @@ pub fn hardware_source_button(
     active: bool,
     enabled: bool,
 ) -> Response {
-    let desired = Vec2::new(ui.available_width(), 54.0);
+    let desired = Vec2::new(ui.available_width(), 35.0);
     let sense = if enabled {
         Sense::click()
     } else {
@@ -746,7 +746,7 @@ pub fn hardware_source_button(
     if active && enabled {
         let bar = Rect::from_min_max(
             Pos2::new(rect.left() + 1.0, rect.top() + 1.0),
-            Pos2::new(rect.right() - 1.0, rect.top() + 4.0),
+            Pos2::new(rect.right() - 1.0, rect.top() + 3.5),
         );
         painter.rect_filled(bar, CornerRadius::ZERO, palette.accent_amber);
     }
@@ -759,18 +759,24 @@ pub fn hardware_source_button(
         palette.text_primary
     };
 
+    let text_w = (rect.width() - 16.0).max(16.0);
+    let title_font = FontId::new(12.0, FontFamily::Proportional);
+    let sub_font = FontId::new(9.5, FontFamily::Monospace);
+    let fitted_title = fit_text_to_width(&painter, label, &title_font, text_w);
+    let fitted_sub = fit_text_to_width(&painter, sublabel, &sub_font, text_w);
+
     painter.text(
-        Pos2::new(rect.left() + 10.0, rect.center().y - 7.0),
+        Pos2::new(rect.left() + 8.0, rect.center().y - 6.0),
         Align2::LEFT_CENTER,
-        label,
-        FontId::new(13.0, FontFamily::Proportional),
+        fitted_title,
+        title_font,
         title_col,
     );
     painter.text(
-        Pos2::new(rect.left() + 10.0, rect.center().y + 10.0),
+        Pos2::new(rect.left() + 8.0, rect.center().y + 8.0),
         Align2::LEFT_CENTER,
-        sublabel,
-        FontId::new(10.0, FontFamily::Monospace),
+        fitted_sub,
+        sub_font,
         palette.text_muted,
     );
 
@@ -839,19 +845,19 @@ fn fader_row(
     readout: &str,
     enabled: bool,
 ) -> Option<f32> {
-    let row_w = ui.available_width().max(260.0);
+    let row_w = ui.available_width().max(220.0);
     let sense = if enabled {
         Sense::click_and_drag()
     } else {
         Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(row_w, 34.0), sense);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(row_w, 28.0), sense);
     let painter = ui.painter_at(rect);
 
     let cy = rect.center().y;
     let label_x = rect.left() + 4.0;
-    let left_x = rect.left() + 96.0;
-    let right_x = (rect.right() - 74.0).max(left_x + 40.0);
+    let left_x = rect.left() + 84.0;
+    let right_x = (rect.right() - 64.0).max(left_x + 40.0);
     let usable = (right_x - left_x).max(1.0);
     let readout_x = rect.right() - 4.0;
 
@@ -891,7 +897,7 @@ fn fader_row(
         Pos2::new(label_x, cy),
         Align2::LEFT_CENTER,
         label,
-        FontId::new(12.0, FontFamily::Proportional),
+        FontId::new(11.5, FontFamily::Proportional),
         if enabled {
             palette.text_primary
         } else {
@@ -947,7 +953,7 @@ fn fader_row(
     }
 
     // Machined rectangular thumb cap
-    let thumb_rect = Rect::from_center_size(Pos2::new(thumb_x, cy), Vec2::new(12.0, 20.0));
+    let thumb_rect = Rect::from_center_size(Pos2::new(thumb_x, cy), Vec2::new(10.0, 16.0));
     painter.rect(
         thumb_rect,
         CornerRadius::same(2),
@@ -967,7 +973,7 @@ fn fader_row(
         StrokeKind::Inside,
     );
     painter.line_segment(
-        [Pos2::new(thumb_x, cy - 5.5), Pos2::new(thumb_x, cy + 5.5)],
+        [Pos2::new(thumb_x, cy - 4.5), Pos2::new(thumb_x, cy + 4.5)],
         Stroke::new(
             1.2_f32,
             if enabled {
@@ -983,7 +989,7 @@ fn fader_row(
         Pos2::new(readout_x, cy),
         Align2::RIGHT_CENTER,
         readout,
-        FontId::new(12.0, FontFamily::Monospace),
+        FontId::new(11.5, FontFamily::Monospace),
         if enabled {
             palette.text_primary
         } else {

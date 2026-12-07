@@ -146,8 +146,8 @@ impl HardwarePalette {
         visuals.window_stroke = Stroke::new(1.0_f32, self.border_hairline);
 
         style.visuals = visuals;
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.item_spacing = egui::vec2(6.0, 4.0);
+        style.spacing.button_padding = egui::vec2(8.0, 4.0);
 
         ctx.set_style_of(egui::Theme::Dark, style.clone());
         ctx.set_style_of(egui::Theme::Light, style.clone());
@@ -159,7 +159,7 @@ impl HardwarePalette {
             .fill(self.deck_panel)
             .stroke(Stroke::new(1.0_f32, self.border_hairline))
             .corner_radius(CornerRadius::same(3))
-            .inner_margin(Margin::same(12))
+            .inner_margin(Margin::same(8))
     }
 
     pub fn well_frame(&self) -> egui::Frame {
@@ -167,6 +167,6 @@ impl HardwarePalette {
             .fill(self.inset_well)
             .stroke(Stroke::new(1.0_f32, self.border_subtle))
             .corner_radius(CornerRadius::same(3))
-            .inner_margin(Margin::same(8))
+            .inner_margin(Margin::same(6))
     }
 }

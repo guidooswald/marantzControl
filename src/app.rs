@@ -17,10 +17,11 @@ use crate::protocol::{
 use crate::telnet::{ClientAction, LogDirection, LogEntry, TelnetEvent, TelnetHandle};
 use crate::theme::HardwarePalette;
 use crate::widgets::{
-    bipolar_fader, hardware_source_button, hw_button, hw_button_mono, hw_swatch_button,
-    hw_toggle_button, oled_display, rotary_volume_knob, section_heading, status_led,
-    unipolar_fader,
+    bipolar_fader, fit_text_to_width, hardware_source_button, hw_button, hw_button_mono,
+    hw_swatch_button, hw_toggle_button, oled_display, rotary_volume_knob, section_heading,
+    status_led, unipolar_fader,
 };
+use crate::{CONSOLE_DRAWER_HEIGHT, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceTab {
@@ -28,7 +29,6 @@ pub enum WorkspaceTab {
     ToneAudio,
     Favorites,
     DisplayTimers,
-    ConsoleSetup,
 }
 
 impl WorkspaceTab {
@@ -38,7 +38,6 @@ impl WorkspaceTab {
             WorkspaceTab::ToneAudio,
             WorkspaceTab::Favorites,
             WorkspaceTab::DisplayTimers,
-            WorkspaceTab::ConsoleSetup,
         ]
     }
 
@@ -48,7 +47,6 @@ impl WorkspaceTab {
             WorkspaceTab::ToneAudio => "TONE & EQ",
             WorkspaceTab::Favorites => "FAVORITES",
             WorkspaceTab::DisplayTimers => "TIMERS",
-            WorkspaceTab::ConsoleSetup => "CONSOLE",
         }
     }
 
@@ -58,7 +56,6 @@ impl WorkspaceTab {
             "tone" | "eq" => Some(Self::ToneAudio),
             "favorites" | "fav" => Some(Self::Favorites),
             "timers" | "display" => Some(Self::DisplayTimers),
-            "console" | "setup" => Some(Self::ConsoleSetup),
             _ => None,
         }
     }
@@ -79,7 +76,8 @@ pub struct MarantzApp {
     active_tab: WorkspaceTab,
     persist_theme: bool,
 
-    // Discovery modal
+    // Discovery & Setup modals
+    show_setup: bool,
     show_discovery: bool,
     scanning_lan: bool,
     discovery_rx: Option<Receiver<Vec<DiscoveredDevice>>>,
@@ -96,7 +94,8 @@ pub struct MarantzApp {
     once_draft: TimerSchedule,
     every_draft: TimerSchedule,
 
-    // Console & Setup
+    // Slide-out Console drawer
+    console_open: bool,
     logs: VecDeque<LogEntry>,
     raw_cmd_input: String,
     log_auto_scroll: bool,
@@ -131,11 +130,12 @@ impl MarantzApp {
             telnet.send(ClientAction::StartDemo);
         }
 
-        let active_tab = opts
-            .tab_override
-            .as_deref()
+        let tab_flag = opts.tab_override.as_deref();
+        let active_tab = tab_flag
             .and_then(WorkspaceTab::from_flag)
             .unwrap_or(WorkspaceTab::SourcesBrowse);
+        let console_open = tab_flag == Some("console");
+        let show_setup = tab_flag == Some("setup");
 
         Self {
             config,
@@ -150,6 +150,7 @@ impl MarantzApp {
             port_input,
             active_tab,
             persist_theme: opts.theme_override.is_none(),
+            show_setup,
             show_discovery: false,
             scanning_lan: false,
             discovery_rx: None,
@@ -161,6 +162,7 @@ impl MarantzApp {
             custom_sleep_mins: 30,
             once_draft: TimerSchedule::default(),
             every_draft: TimerSchedule::default(),
+            console_open,
             logs: VecDeque::with_capacity(400),
             raw_cmd_input: String::new(),
             log_auto_scroll: true,
@@ -236,11 +238,32 @@ impl MarantzApp {
         self.telnet.send(ClientAction::Connect { host, port });
     }
 
+    fn toggle_console(&mut self, ctx: &egui::Context) {
+        self.console_open = !self.console_open;
+        let cur = ctx
+            .input(|i| i.viewport().inner_rect.map(|r| r.size()))
+            .unwrap_or_else(|| Vec2::new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT));
+        let next_h = if self.console_open {
+            cur.y + CONSOLE_DRAWER_HEIGHT
+        } else {
+            (cur.y - CONSOLE_DRAWER_HEIGHT).max(MIN_WINDOW_HEIGHT)
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(cur.x, next_h)));
+        ctx.request_repaint();
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if !self.connected || ctx.wants_keyboard_input() {
-            return;
-        }
+        let wants_text = ctx.wants_keyboard_input();
+        let mut toggle_drawer = false;
         ctx.input(|i| {
+            if i.key_pressed(Key::F12)
+                || (!wants_text && i.modifiers.ctrl && i.key_pressed(Key::Backtick))
+            {
+                toggle_drawer = true;
+            }
+            if !self.connected || wants_text {
+                return;
+            }
             if i.key_pressed(Key::ArrowUp)
                 || i.key_pressed(Key::Plus)
                 || i.key_pressed(Key::Equals)
@@ -266,6 +289,9 @@ impl MarantzApp {
                 }
             }
         });
+        if toggle_drawer {
+            self.toggle_console(ctx);
+        }
     }
 
     fn render_header(&mut self, ctx: &egui::Context) {
@@ -274,38 +300,38 @@ impl MarantzApp {
                 egui::Frame::new()
                     .fill(self.palette.deck_panel)
                     .stroke(Stroke::new(1.0_f32, self.palette.border_hairline))
-                    .inner_margin(Margin::symmetric(14, 9)),
+                    .inner_margin(Margin::symmetric(10, 5)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(
-                            RichText::new("MARANTZ  M-CR510")
-                                .size(15.0)
+                            RichText::new("MARANTZ M-CR510")
+                                .size(13.5)
                                 .strong()
                                 .color(self.palette.accent_brass),
                         );
                         ui.label(
                             RichText::new(format!("MELODY STREAM · v{}", env!("APP_VERSION_SHORT")))
-                                .size(9.5)
+                                .size(9.0)
                                 .monospace()
                                 .color(self.palette.text_muted),
                         )
                         .on_hover_text(format!("Marantz M-CR510 Control v{}", env!("APP_VERSION_FULL")));
                     });
 
-                    ui.add_space(10.0);
+                    ui.add_space(6.0);
 
-                    // Connection capsule
+                    // Compact connection capsule
                     self.palette
                         .well_frame()
-                        .inner_margin(Margin::symmetric(8, 4))
+                        .inner_margin(Margin::symmetric(6, 3))
                         .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.spacing_mut().item_spacing.x = 5.0;
                             ui.horizontal(|ui| {
                                 let (led_rect, _) =
-                                    ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                                    ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
                                 let led_col = if self.connected {
                                     if self.demo_mode {
                                         self.palette.accent_amber
@@ -318,24 +344,24 @@ impl MarantzApp {
                                 status_led(
                                     ui.painter(),
                                     led_rect.center(),
-                                    4.2,
+                                    3.8,
                                     led_col,
                                     self.connected || self.last_error.is_some(),
                                 );
 
                                 ui.add_sized(
-                                    [152.0, 30.0],
+                                    [130.0, 26.0],
                                     egui::TextEdit::singleline(&mut self.host_input)
                                         .hint_text("192.168.1.50")
-                                        .font(FontId::monospace(14.0))
+                                        .font(FontId::monospace(13.0))
                                         .horizontal_align(Align::Center)
                                         .vertical_align(Align::Center),
                                 );
 
                                 if !self.config.recent_hosts.is_empty() {
                                     egui::ComboBox::from_id_salt("recent_hosts_combo")
-                                        .width(20.0)
-                                        .height(30.0)
+                                        .width(18.0)
+                                        .height(26.0)
                                         .selected_text("")
                                         .show_ui(ui, |ui| {
                                             for h in self.config.recent_hosts.clone() {
@@ -349,14 +375,14 @@ impl MarantzApp {
                                 ui.label(
                                     RichText::new(":")
                                         .monospace()
-                                        .size(14.0)
+                                        .size(13.0)
                                         .strong()
                                         .color(self.palette.text_muted),
                                 );
                                 ui.add_sized(
-                                    [44.0, 30.0],
+                                    [38.0, 26.0],
                                     egui::TextEdit::singleline(&mut self.port_input)
-                                        .font(FontId::monospace(14.0))
+                                        .font(FontId::monospace(13.0))
                                         .horizontal_align(Align::Center)
                                         .vertical_align(Align::Center),
                                 );
@@ -366,8 +392,8 @@ impl MarantzApp {
                                         ui,
                                         &self.palette,
                                         "Disconnect",
-                                        86.0,
-                                        30.0,
+                                        76.0,
+                                        26.0,
                                         false,
                                         true,
                                     )
@@ -379,8 +405,8 @@ impl MarantzApp {
                                     ui,
                                     &self.palette,
                                     "Connect",
-                                    86.0,
-                                    30.0,
+                                    76.0,
+                                    26.0,
                                     false,
                                     true,
                                 )
@@ -388,47 +414,12 @@ impl MarantzApp {
                                 {
                                     self.trigger_connect();
                                 }
-
-                                if hw_button(
-                                    ui,
-                                    &self.palette,
-                                    "Scan LAN",
-                                    80.0,
-                                    30.0,
-                                    false,
-                                    true,
-                                )
-                                .clicked()
-                                {
-                                    self.show_discovery = true;
-                                    self.scanning_lan = true;
-                                    self.discovered.clear();
-                                    self.discovery_rx = Some(scan_lan_async(ctx.clone()));
-                                }
-
-                                if hw_button(
-                                    ui,
-                                    &self.palette,
-                                    if self.demo_mode { "Exit Demo" } else { "Demo" },
-                                    80.0,
-                                    30.0,
-                                    self.demo_mode,
-                                    true,
-                                )
-                                .clicked()
-                                {
-                                    if self.demo_mode {
-                                        self.telnet.send(ClientAction::Disconnect);
-                                    } else {
-                                        self.telnet.send(ClientAction::StartDemo);
-                                    }
-                                }
                             });
                         });
 
-                    // Right-aligned utilities & Power switch
+                    // Right-aligned utilities: Setup modal + Power
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().item_spacing.x = 5.0;
                         let is_on = self.state.power == PowerState::On;
                         let pwr_label = match self.state.power {
                             PowerState::On => "POWER ON",
@@ -446,8 +437,8 @@ impl MarantzApp {
                             pwr_label,
                             is_on,
                             led_col,
-                            112.0,
-                            30.0,
+                            96.0,
+                            26.0,
                             self.connected,
                         ) {
                             if is_on {
@@ -457,47 +448,28 @@ impl MarantzApp {
                             }
                         }
 
-                        let theme_txt = match self.config.theme {
-                            ThemeKind::Graphite => "Graphite",
-                            ThemeKind::Silver => "Silver",
-                        };
-                        if hw_button(ui, &self.palette, theme_txt, 76.0, 30.0, false, true)
-                            .on_hover_text("Switch hardware finish (Graphite / Silver)")
-                            .clicked()
-                        {
-                            self.config.theme = match self.config.theme {
-                                ThemeKind::Graphite => ThemeKind::Silver,
-                                ThemeKind::Silver => ThemeKind::Graphite,
-                            };
-                            self.palette = HardwarePalette::from_kind(self.config.theme);
-                            self.palette.apply_to_ctx(ctx);
-                            if self.persist_theme {
-                                self.config.save();
-                            }
-                        }
-
                         if hw_button(
                             ui,
                             &self.palette,
-                            "Sync",
+                            "Setup",
                             58.0,
-                            30.0,
-                            false,
-                            self.connected,
+                            26.0,
+                            self.show_setup || self.demo_mode,
+                            true,
                         )
-                        .on_hover_text("Query all receiver parameters")
+                        .on_hover_text("Scan LAN, Sync, Finish, Demo & Preferences")
                         .clicked()
                         {
-                            self.telnet.send(ClientAction::QueryAll);
+                            self.show_setup = !self.show_setup;
                         }
                     });
                 });
 
                 if let Some(err) = &self.last_error {
-                    ui.add_space(4.0);
+                    ui.add_space(3.0);
                     ui.label(
                         RichText::new(format!("LINK NOTICE: {err}"))
-                            .size(11.0)
+                            .size(10.5)
                             .monospace()
                             .color(self.palette.led_red),
                     );
@@ -507,15 +479,15 @@ impl MarantzApp {
 
     fn render_left_deck(&mut self, ui: &mut egui::Ui) {
         self.palette.panel_frame().show(ui, |ui| {
-            ui.set_min_width(290.0);
+            ui.set_min_width(230.0);
 
             section_heading(ui, &self.palette, "OLED DISPLAY");
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             oled_display(ui, &self.palette, &self.state, self.connected, self.demo_mode);
 
-            ui.add_space(12.0);
+            ui.add_space(4.0);
             section_heading(ui, &self.palette, "MASTER VOLUME");
-            ui.add_space(6.0);
+            ui.add_space(2.0);
 
             ui.vertical_centered(|ui| {
                 if let Some(new_vol) = rotary_volume_knob(
@@ -533,14 +505,14 @@ impl MarantzApp {
                 }
             });
 
-            ui.add_space(6.0);
+            ui.add_space(2.0);
             ui.columns(3, |cols| {
                 if hw_button_mono(
                     &mut cols[0],
                     &self.palette,
                     "VOL -",
                     0.0,
-                    34.0,
+                    24.0,
                     false,
                     self.connected,
                 )
@@ -555,7 +527,7 @@ impl MarantzApp {
                     self.state.muted,
                     self.palette.led_red,
                     0.0,
-                    34.0,
+                    24.0,
                     self.connected,
                 ) {
                     if self.state.muted {
@@ -569,7 +541,7 @@ impl MarantzApp {
                     &self.palette,
                     "VOL +",
                     0.0,
-                    34.0,
+                    24.0,
                     false,
                     self.connected,
                 )
@@ -579,9 +551,9 @@ impl MarantzApp {
                 }
             });
 
-            ui.add_space(12.0);
+            ui.add_space(4.0);
             section_heading(ui, &self.palette, "TRANSPORT");
-            ui.add_space(6.0);
+            ui.add_space(2.0);
 
             ui.columns(5, |cols| {
                 let btns = [
@@ -597,7 +569,7 @@ impl MarantzApp {
                         &self.palette,
                         glyph,
                         0.0,
-                        32.0,
+                        24.0,
                         false,
                         self.connected,
                     )
@@ -609,14 +581,14 @@ impl MarantzApp {
                 }
             });
 
-            ui.add_space(6.0);
+            ui.add_space(3.0);
             ui.columns(2, |cols| {
                 if hw_button_mono(
                     &mut cols[0],
                     &self.palette,
                     self.state.repeat.label(),
                     0.0,
-                    32.0,
+                    24.0,
                     self.state.repeat != crate::protocol::RepeatMode::Off,
                     self.connected,
                 )
@@ -631,7 +603,7 @@ impl MarantzApp {
                     &self.palette,
                     self.state.shuffle.label(),
                     0.0,
-                    32.0,
+                    24.0,
                     self.state.shuffle == crate::protocol::ShuffleMode::On,
                     self.connected,
                 )
@@ -643,9 +615,9 @@ impl MarantzApp {
                 }
             });
 
-            ui.add_space(10.0);
-            section_heading(ui, &self.palette, "QUICK STATUS");
             ui.add_space(4.0);
+            section_heading(ui, &self.palette, "QUICK STATUS");
+            ui.add_space(2.0);
             self.palette.well_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let dim_txt = self.state.dimmer.map(|d| d.label()).unwrap_or("—");
@@ -653,8 +625,8 @@ impl MarantzApp {
                         ui,
                         &self.palette,
                         &format!("Dim: {dim_txt}"),
-                        96.0,
-                        30.0,
+                        80.0,
+                        22.0,
                         false,
                         self.connected,
                     )
@@ -668,8 +640,8 @@ impl MarantzApp {
                         ui,
                         &self.palette,
                         clock_txt,
-                        62.0,
-                        30.0,
+                        50.0,
+                        22.0,
                         false,
                         self.connected,
                     )
@@ -681,12 +653,12 @@ impl MarantzApp {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let slp = match self.state.sleep_minutes {
-                            Some(m) => format!("Sleep {m}m"),
-                            None => "Sleep Off".to_string(),
+                            Some(m) => format!("Slp {m}m"),
+                            None => "Slp Off".to_string(),
                         };
                         ui.label(
                             RichText::new(slp)
-                                .size(11.0)
+                                .size(10.0)
                                 .monospace()
                                 .color(self.palette.text_secondary),
                         );
@@ -698,7 +670,7 @@ impl MarantzApp {
 
     fn render_right_workspace(&mut self, ui: &mut egui::Ui) {
         self.palette.panel_frame().show(ui, |ui| {
-            // Equal-width workspace tab bar
+            // Equal-width workspace tab bar (4 main tabs)
             let tabs = WorkspaceTab::all();
             ui.columns(tabs.len(), |cols| {
                 for (i, &tab) in tabs.iter().enumerate() {
@@ -708,7 +680,7 @@ impl MarantzApp {
                         &self.palette,
                         tab.title(),
                         0.0,
-                        32.0,
+                        26.0,
                         active,
                         true,
                     )
@@ -722,7 +694,7 @@ impl MarantzApp {
                 }
             });
 
-            ui.add_space(8.0);
+            ui.add_space(3.0);
             let sep_rect = ui.available_rect_before_wrap();
             ui.painter().line_segment(
                 [
@@ -731,21 +703,20 @@ impl MarantzApp {
                 ],
                 Stroke::new(1.0_f32, self.palette.border_hairline),
             );
-            ui.add_space(10.0);
+            ui.add_space(4.0);
 
             egui::ScrollArea::vertical().show(ui, |ui| match self.active_tab {
                 WorkspaceTab::SourcesBrowse => self.tab_sources_and_browse(ui),
                 WorkspaceTab::ToneAudio => self.tab_tone_and_audio(ui),
                 WorkspaceTab::Favorites => self.tab_favorites(ui),
                 WorkspaceTab::DisplayTimers => self.tab_display_and_timers(ui),
-                WorkspaceTab::ConsoleSetup => self.tab_console_and_setup(ui),
             });
         });
     }
 
     fn tab_sources_and_browse(&mut self, ui: &mut egui::Ui) {
         section_heading(ui, &self.palette, "INPUT SOURCE MATRIX");
-        ui.add_space(6.0);
+        ui.add_space(3.0);
 
         let sources = InputSource::all_standard();
         for row in sources.chunks(3) {
@@ -767,12 +738,12 @@ impl MarantzApp {
                     }
                 }
             });
-            ui.add_space(4.0);
+            ui.add_space(2.0);
         }
 
-        ui.add_space(10.0);
-        section_heading(ui, &self.palette, "NETWORK / USB / RADIO BROWSER (NSE0–NSE8)");
-        ui.add_space(6.0);
+        ui.add_space(4.0);
+        section_heading(ui, &self.palette, "NETWORK / USB / RADIO BROWSER");
+        ui.add_space(3.0);
 
         ui.columns(2, |cols| {
             // Left: 9-line OSD list inside recessed OLED well
@@ -780,10 +751,10 @@ impl MarantzApp {
                 .fill(self.palette.oled_bg)
                 .stroke(Stroke::new(1.0_f32, self.palette.oled_border))
                 .corner_radius(CornerRadius::same(3))
-                .inner_margin(Margin::same(8))
+                .inner_margin(Margin::same(5))
                 .show(&mut cols[0], |ui| {
                     let header = if !self.state.has_any_osd_text() {
-                        "No OSD lines loaded (click SYNC OSD)".to_string()
+                        "No OSD lines loaded (SYNC OSD)".to_string()
                     } else if !self.state.nse_lines[0].text.is_empty() {
                         self.state.nse_lines[0].text.clone()
                     } else {
@@ -796,10 +767,10 @@ impl MarantzApp {
                     ui.label(
                         RichText::new(header)
                             .monospace()
-                            .size(12.0)
+                            .size(10.5)
                             .color(self.palette.accent_brass),
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(2.0);
 
                     let cursor_idx = self
                         .state
@@ -810,6 +781,7 @@ impl MarantzApp {
                         .find(|(_, l)| l.is_cursor)
                         .map(|(i, _)| i);
 
+                    let row_font = FontId::monospace(10.5);
                     for idx in 1..=8 {
                         let line = &self.state.nse_lines[idx];
                         let prefix = if line.is_cursor {
@@ -827,7 +799,7 @@ impl MarantzApp {
                             format!("{prefix} {}", line.text)
                         };
                         let (row_rect, resp) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 24.0),
+                            Vec2::new(ui.available_width(), 17.5),
                             egui::Sense::click(),
                         );
                         let p = ui.painter_at(row_rect);
@@ -846,11 +818,17 @@ impl MarantzApp {
                                 Color32::from_rgba_unmultiplied(255, 255, 255, 14),
                             );
                         }
+                        let fitted = fit_text_to_width(
+                            &p,
+                            &display_text,
+                            &row_font,
+                            row_rect.width() - 10.0,
+                        );
                         p.text(
-                            egui::Pos2::new(row_rect.left() + 8.0, row_rect.center().y),
+                            egui::Pos2::new(row_rect.left() + 5.0, row_rect.center().y),
                             egui::Align2::LEFT_CENTER,
-                            display_text,
-                            FontId::monospace(12.0),
+                            fitted,
+                            row_font.clone(),
                             if line.is_cursor {
                                 self.palette.oled_text
                             } else if line.text.is_empty() {
@@ -883,43 +861,43 @@ impl MarantzApp {
             self.palette.well_frame().show(&mut cols[1], |ui| {
                 ui.label(
                     RichText::new("CURSOR & MENU NAVIGATION")
-                        .size(10.5)
+                        .size(10.0)
                         .color(self.palette.text_secondary)
                         .strong(),
                 );
-                ui.add_space(6.0);
+                ui.add_space(3.0);
 
                 ui.columns(3, |d| {
                     d[0].label("");
-                    if hw_button(&mut d[1], &self.palette, "UP", 0.0, 32.0, false, self.connected)
+                    if hw_button(&mut d[1], &self.palette, "UP", 0.0, 24.0, false, self.connected)
                         .clicked()
                     {
                         self.send_cmd(NavCommand::Up.command());
                     }
                     d[2].label("");
                 });
-                ui.add_space(4.0);
+                ui.add_space(2.0);
                 ui.columns(3, |d| {
-                    if hw_button(&mut d[0], &self.palette, "BACK", 0.0, 32.0, false, self.connected)
+                    if hw_button(&mut d[0], &self.palette, "BACK", 0.0, 24.0, false, self.connected)
                         .clicked()
                     {
                         self.send_cmd(NavCommand::Left.command());
                     }
-                    if hw_button(&mut d[1], &self.palette, "ENTER", 0.0, 32.0, true, self.connected)
+                    if hw_button(&mut d[1], &self.palette, "ENTER", 0.0, 24.0, true, self.connected)
                         .clicked()
                     {
                         self.send_cmd(NavCommand::Enter.command());
                     }
-                    if hw_button(&mut d[2], &self.palette, "RIGHT", 0.0, 32.0, false, self.connected)
+                    if hw_button(&mut d[2], &self.palette, "RIGHT", 0.0, 24.0, false, self.connected)
                         .clicked()
                     {
                         self.send_cmd(NavCommand::Right.command());
                     }
                 });
-                ui.add_space(4.0);
+                ui.add_space(2.0);
                 ui.columns(3, |d| {
                     d[0].label("");
-                    if hw_button(&mut d[1], &self.palette, "DOWN", 0.0, 32.0, false, self.connected)
+                    if hw_button(&mut d[1], &self.palette, "DOWN", 0.0, 24.0, false, self.connected)
                         .clicked()
                     {
                         self.send_cmd(NavCommand::Down.command());
@@ -927,19 +905,19 @@ impl MarantzApp {
                     d[2].label("");
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(4.0);
                 ui.columns(3, |p| {
-                    if hw_button(&mut p[0], &self.palette, "PG UP", 0.0, 32.0, false, self.connected)
+                    if hw_button(&mut p[0], &self.palette, "PG UP", 0.0, 24.0, false, self.connected)
                         .clicked()
                     {
                         self.send_cmd(NavCommand::PageUp.command());
                     }
-                    if hw_button(&mut p[1], &self.palette, "PG DN", 0.0, 32.0, false, self.connected)
+                    if hw_button(&mut p[1], &self.palette, "PG DN", 0.0, 24.0, false, self.connected)
                         .clicked()
                     {
                         self.send_cmd(NavCommand::PageDown.command());
                     }
-                    if hw_button(&mut p[2], &self.palette, "SYNC OSD", 0.0, 32.0, false, self.connected)
+                    if hw_button(&mut p[2], &self.palette, "SYNC OSD", 0.0, 24.0, false, self.connected)
                         .on_hover_text("Refresh OSD lines")
                         .clicked()
                     {
@@ -947,14 +925,14 @@ impl MarantzApp {
                     }
                 });
 
-                ui.add_space(6.0);
+                ui.add_space(3.0);
                 ui.columns(2, |s| {
                     if hw_button_mono(
                         &mut s[0],
                         &self.palette,
                         "<< REW",
                         0.0,
-                        32.0,
+                        24.0,
                         false,
                         self.connected,
                     )
@@ -967,7 +945,7 @@ impl MarantzApp {
                         &self.palette,
                         "FWD >>",
                         0.0,
-                        32.0,
+                        24.0,
                         false,
                         self.connected,
                     )
@@ -977,13 +955,13 @@ impl MarantzApp {
                     }
                 });
 
-                ui.add_space(6.0);
+                ui.add_space(3.0);
                 if hw_button(
                     ui,
                     &self.palette,
                     "FAV CALL — RECALL PRESETS",
                     0.0,
-                    32.0,
+                    24.0,
                     false,
                     true,
                 )
@@ -1001,7 +979,7 @@ impl MarantzApp {
 
     fn tab_tone_and_audio(&mut self, ui: &mut egui::Ui) {
         section_heading(ui, &self.palette, "SIGNAL PATH & BASS ENHANCEMENT");
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
         ui.columns(2, |cols| {
             if hw_toggle_button(
@@ -1011,7 +989,7 @@ impl MarantzApp {
                 self.state.source_direct,
                 self.palette.accent_amber,
                 0.0,
-                34.0,
+                28.0,
                 self.connected,
             ) {
                 let next = !self.state.source_direct;
@@ -1027,7 +1005,7 @@ impl MarantzApp {
                 self.state.dbb,
                 self.palette.accent_brass,
                 0.0,
-                34.0,
+                28.0,
                 dbb_enabled,
             ) {
                 let next = !self.state.dbb;
@@ -1037,17 +1015,17 @@ impl MarantzApp {
         });
 
         if self.state.source_direct {
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.label(
-                RichText::new("Source Direct active: Bass, Treble, and DBB circuits are bypassed for pure signal output.")
-                    .size(11.0)
+                RichText::new("Source Direct active: Bass, Treble, and DBB circuits are bypassed.")
+                    .size(10.5)
                     .color(self.palette.accent_amber),
             );
         }
 
-        ui.add_space(14.0);
+        ui.add_space(10.0);
         section_heading(ui, &self.palette, "TONE & BALANCE CONTOUR");
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
         let tone_enabled = self.connected && !self.state.source_direct;
         self.palette.well_frame().show(ui, |ui| {
@@ -1066,7 +1044,7 @@ impl MarantzApp {
                 self.send_cmd(format_bass_command(new_bass));
             }
 
-            ui.add_space(4.0);
+            ui.add_space(3.0);
             let treb_txt = format!("{:+} dB", self.state.treble_db);
             if let Some(new_treb) = bipolar_fader(
                 ui,
@@ -1082,7 +1060,7 @@ impl MarantzApp {
                 self.send_cmd(format_treble_command(new_treb));
             }
 
-            ui.add_space(4.0);
+            ui.add_space(3.0);
             let bal_txt = if self.state.balance == 0 {
                 "CTR".to_string()
             } else if self.state.balance < 0 {
@@ -1104,11 +1082,11 @@ impl MarantzApp {
                 self.send_cmd(format_balance_command(new_bal));
             }
 
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Double-click any fader to zero. Scroll wheel steps by 1.")
-                        .size(10.5)
+                        .size(10.0)
                         .color(self.palette.text_muted),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1116,8 +1094,8 @@ impl MarantzApp {
                         ui,
                         &self.palette,
                         "Reset All Flat",
-                        126.0,
-                        32.0,
+                        116.0,
+                        28.0,
                         false,
                         self.connected,
                     )
@@ -1136,9 +1114,9 @@ impl MarantzApp {
             });
         });
 
-        ui.add_space(14.0);
+        ui.add_space(10.0);
         section_heading(ui, &self.palette, "SPEAKER RESPONSE OPTIMIZATION");
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
         let modes = SpeakerResponse::all();
         ui.columns(modes.len(), |cols| {
@@ -1149,7 +1127,7 @@ impl MarantzApp {
                     &self.palette,
                     mode.label(),
                     0.0,
-                    32.0,
+                    28.0,
                     active,
                     self.connected,
                 )
@@ -1169,7 +1147,7 @@ impl MarantzApp {
             &self.palette,
             &format!("FAVORITE PRESETS · CALL / STORE ({filled_count} SAVED ON UNIT)"),
         );
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
         ui.columns(4, |cols| {
             if hw_button(
@@ -1177,7 +1155,7 @@ impl MarantzApp {
                 &self.palette,
                 "Refresh (FV ?)",
                 0.0,
-                32.0,
+                28.0,
                 false,
                 self.connected,
             )
@@ -1191,7 +1169,7 @@ impl MarantzApp {
                 &self.palette,
                 "Add Current",
                 0.0,
-                32.0,
+                28.0,
                 false,
                 self.connected,
             )
@@ -1212,7 +1190,7 @@ impl MarantzApp {
                 self.fav_save_mode,
                 self.palette.accent_amber,
                 0.0,
-                32.0,
+                28.0,
                 true,
             ) {
                 self.fav_save_mode = !self.fav_save_mode;
@@ -1226,7 +1204,7 @@ impl MarantzApp {
                     "Show All 01–50"
                 },
                 0.0,
-                32.0,
+                28.0,
                 self.fav_show_all,
                 true,
             )
@@ -1236,18 +1214,20 @@ impl MarantzApp {
             }
         });
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         if let Some(slot) = self.fav_editing_slot {
             self.palette.well_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("Label for Preset {slot:02}:"))
+                        RichText::new(format!("Label {slot:02}:"))
                             .monospace()
-                            .size(12.0),
+                            .size(11.5),
                     );
-                    ui.text_edit_singleline(&mut self.fav_label_draft);
-                    if hw_button(ui, &self.palette, "Save Label", 96.0, 30.0, true, true).clicked()
-                    {
+                    ui.add_sized(
+                        [150.0, 24.0],
+                        egui::TextEdit::singleline(&mut self.fav_label_draft),
+                    );
+                    if hw_button(ui, &self.palette, "Save", 68.0, 26.0, true, true).clicked() {
                         let clean = self.fav_label_draft.trim().to_string();
                         if clean.is_empty() {
                             self.config.favorite_labels.remove(&slot);
@@ -1261,8 +1241,8 @@ impl MarantzApp {
                         ui,
                         &self.palette,
                         "Delete Slot",
-                        96.0,
-                        30.0,
+                        84.0,
+                        26.0,
                         false,
                         self.connected,
                     )
@@ -1273,12 +1253,12 @@ impl MarantzApp {
                         self.send_cmd("FV ?");
                         self.fav_editing_slot = None;
                     }
-                    if hw_button(ui, &self.palette, "Cancel", 80.0, 30.0, false, true).clicked() {
+                    if hw_button(ui, &self.palette, "Cancel", 68.0, 26.0, false, true).clicked() {
                         self.fav_editing_slot = None;
                     }
                 });
             });
-            ui.add_space(6.0);
+            ui.add_space(4.0);
         }
 
         let slots: Vec<u8> = if self.fav_show_all {
@@ -1297,8 +1277,8 @@ impl MarantzApp {
             }
         };
 
-        for chunk in slots.chunks(3) {
-            ui.columns(3, |cols| {
+        for chunk in slots.chunks(2) {
+            ui.columns(2, |cols| {
                 for (i, &slot) in chunk.iter().enumerate() {
                     let display_name = self
                         .config
@@ -1313,7 +1293,7 @@ impl MarantzApp {
                         &self.palette,
                         &caption,
                         0.0,
-                        34.0,
+                        28.0,
                         self.fav_save_mode,
                         self.connected,
                     )
@@ -1339,23 +1319,23 @@ impl MarantzApp {
                     }
                 }
             });
-            ui.add_space(4.0);
+            ui.add_space(3.0);
         }
     }
 
     fn tab_display_and_timers(&mut self, ui: &mut egui::Ui) {
         section_heading(ui, &self.palette, "FRONT OLED DIMMER & PANEL ILLUMINATION");
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
         self.palette.well_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(
-                    Vec2::new(124.0, 32.0),
+                    Vec2::new(102.0, 26.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         ui.label(
                             RichText::new("OLED Dimmer:")
-                                .size(12.0)
+                                .size(11.5)
                                 .color(self.palette.text_secondary),
                         );
                     },
@@ -1369,7 +1349,7 @@ impl MarantzApp {
                             &self.palette,
                             mode.label(),
                             0.0,
-                            32.0,
+                            26.0,
                             active,
                             self.connected,
                         )
@@ -1384,7 +1364,7 @@ impl MarantzApp {
                         &self.palette,
                         "Cycle",
                         0.0,
-                        32.0,
+                        26.0,
                         false,
                         self.connected,
                     )
@@ -1395,15 +1375,15 @@ impl MarantzApp {
                 });
             });
 
-            ui.add_space(8.0);
+            ui.add_space(5.0);
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(
-                    Vec2::new(124.0, 32.0),
+                    Vec2::new(102.0, 26.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         ui.label(
                             RichText::new("Illumination:")
-                                .size(12.0)
+                                .size(11.5)
                                 .color(self.palette.text_secondary),
                         );
                     },
@@ -1425,7 +1405,7 @@ impl MarantzApp {
                             swatch,
                             active,
                             0.0,
-                            32.0,
+                            26.0,
                             self.connected,
                         )
                         .clicked()
@@ -1438,9 +1418,9 @@ impl MarantzApp {
             });
         });
 
-        ui.add_space(12.0);
+        ui.add_space(8.0);
         section_heading(ui, &self.palette, "SLEEP TIMER");
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
         self.palette.well_frame().show(ui, |ui| {
             ui.columns(7, |cols| {
@@ -1449,7 +1429,7 @@ impl MarantzApp {
                     &self.palette,
                     "Off",
                     0.0,
-                    32.0,
+                    26.0,
                     self.state.sleep_minutes.is_none(),
                     self.connected,
                 )
@@ -1466,7 +1446,7 @@ impl MarantzApp {
                         &self.palette,
                         &format!("{mins}m"),
                         0.0,
-                        32.0,
+                        26.0,
                         active,
                         self.connected,
                     )
@@ -1478,11 +1458,11 @@ impl MarantzApp {
                 }
             });
 
-            ui.add_space(8.0);
+            ui.add_space(5.0);
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Custom duration:")
-                        .size(12.0)
+                        .size(11.5)
                         .color(self.palette.text_secondary),
                 );
                 ui.add(
@@ -1494,8 +1474,8 @@ impl MarantzApp {
                     ui,
                     &self.palette,
                     "Set Custom",
-                    108.0,
-                    32.0,
+                    96.0,
+                    26.0,
                     false,
                     self.connected,
                 )
@@ -1507,9 +1487,9 @@ impl MarantzApp {
             });
         });
 
-        ui.add_space(12.0);
+        ui.add_space(8.0);
         section_heading(ui, &self.palette, "ALARM & SCHEDULE TIMERS");
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
         ui.columns(2, |cols| {
             self.render_timer_card(&mut cols[0], true);
@@ -1540,7 +1520,7 @@ impl MarantzApp {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(title)
-                        .size(11.5)
+                        .size(11.0)
                         .strong()
                         .color(self.palette.accent_brass),
                 );
@@ -1551,8 +1531,8 @@ impl MarantzApp {
                         if draft.enabled { "ENABLED" } else { "DISABLED" },
                         draft.enabled,
                         self.palette.led_green,
-                        108.0,
-                        30.0,
+                        96.0,
+                        24.0,
                         self.connected,
                     ) {
                         draft.enabled = !draft.enabled;
@@ -1562,26 +1542,27 @@ impl MarantzApp {
                 });
             });
 
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Start:").size(11.5));
+                ui.label(RichText::new("Start:").size(11.0));
                 ui.add(egui::DragValue::new(&mut draft.start_hour).range(0..=23).prefix("H "));
                 ui.add(egui::DragValue::new(&mut draft.start_min).range(0..=59).prefix("M "));
-                ui.add_space(8.0);
-                ui.label(RichText::new("Stop:").size(11.5));
+                ui.add_space(4.0);
+                ui.label(RichText::new("Stop:").size(11.0));
                 ui.add(egui::DragValue::new(&mut draft.stop_hour).range(0..=23).prefix("H "));
                 ui.add(egui::DragValue::new(&mut draft.stop_min).range(0..=59).prefix("M "));
             });
 
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Source:").size(11.5));
+                ui.label(RichText::new("Source:").size(11.0));
                 let current_label = TimerSchedule::timer_sources()
                     .iter()
                     .find(|(c, _, _)| *c == draft.source_code)
                     .map(|(_, l, _)| *l)
                     .unwrap_or("Favorites");
                 egui::ComboBox::from_id_salt(id_salt)
+                    .width(96.0)
                     .selected_text(current_label)
                     .show_ui(ui, |ui| {
                         for (code, label, _) in TimerSchedule::timer_sources() {
@@ -1595,19 +1576,19 @@ impl MarantzApp {
                     });
 
                 if matches!(draft.source_code.as_str(), "FV" | "IR") {
-                    ui.label(RichText::new("Preset:").size(11.5));
+                    ui.label(RichText::new("Ch:").size(11.0));
                     ui.add(egui::DragValue::new(&mut draft.preset).range(1..=50));
                 }
             });
 
-            ui.add_space(8.0);
+            ui.add_space(5.0);
             let preview = draft.format_command(prefix);
             if hw_button(
                 ui,
                 &self.palette,
                 "Apply Schedule",
                 0.0,
-                32.0,
+                26.0,
                 false,
                 self.connected,
             )
@@ -1615,11 +1596,11 @@ impl MarantzApp {
             {
                 pending_cmd = Some(preview.clone());
             }
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             ui.label(
                 RichText::new(format!("Wire: {preview}"))
                     .monospace()
-                    .size(10.5)
+                    .size(10.0)
                     .color(self.palette.text_muted),
             );
         });
@@ -1635,178 +1616,353 @@ impl MarantzApp {
         }
     }
 
-    fn tab_console_and_setup(&mut self, ui: &mut egui::Ui) {
-        section_heading(ui, &self.palette, "LIVE TELNET MONITOR (CR-DELIMITED)");
-        ui.add_space(6.0);
-
-        ui.horizontal(|ui| {
-            let enter_hit = ui
-                .add_sized(
-                    [260.0, 30.0],
-                    egui::TextEdit::singleline(&mut self.raw_cmd_input)
-                        .hint_text("Raw command (e.g. PW?, SIIRADIO, MV25)")
-                        .font(FontId::monospace(12.0)),
-                )
-                .lost_focus()
-                && ui.input(|i| i.key_pressed(Key::Enter));
-
-            if (hw_button(
-                ui,
-                &self.palette,
-                "Send",
-                76.0,
-                32.0,
-                false,
-                self.connected,
+    fn render_console_drawer(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("console_drawer")
+            .frame(
+                egui::Frame::new()
+                    .fill(self.palette.deck_panel)
+                    .stroke(Stroke::new(1.0_f32, self.palette.border_hairline))
+                    .inner_margin(Margin::symmetric(10, 4)),
             )
-            .clicked()
-                || enter_hit)
-                && !self.raw_cmd_input.trim().is_empty()
-            {
-                let cmd = self.raw_cmd_input.trim().to_string();
-                self.send_cmd(cmd);
-                self.raw_cmd_input.clear();
-            }
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let toggle_lbl = if self.console_open {
+                        "v CONSOLE"
+                    } else {
+                        "^ CONSOLE"
+                    };
+                    if hw_button_mono(
+                        ui,
+                        &self.palette,
+                        toggle_lbl,
+                        92.0,
+                        22.0,
+                        self.console_open,
+                        true,
+                    )
+                    .on_hover_text("Toggle live Telnet/HTTP console (F12 or Ctrl+`)")
+                    .clicked()
+                    {
+                        self.toggle_console(ctx);
+                    }
 
-            if hw_button(ui, &self.palette, "Clear", 76.0, 32.0, false, true).clicked() {
-                self.logs.clear();
-            }
-            ui.checkbox(&mut self.log_auto_scroll, "Auto-scroll");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("v{}", env!("APP_VERSION_FULL")))
-                        .size(10.5)
-                        .monospace()
-                        .color(self.palette.text_muted),
-                );
-            });
-        });
-
-        ui.add_space(6.0);
-        egui::Frame::new()
-            .fill(self.palette.oled_bg)
-            .stroke(Stroke::new(1.0_f32, self.palette.oled_border))
-            .corner_radius(CornerRadius::same(3))
-            .inner_margin(Margin::same(8))
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("telnet_log_scroll")
-                    .max_height(180.0)
-                    .stick_to_bottom(self.log_auto_scroll)
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        for entry in &self.logs {
-                            let (arrow, col) = match entry.direction {
-                                LogDirection::Tx => ("TX ->", self.palette.accent_brass),
-                                LogDirection::Rx => ("RX <-", self.palette.oled_text),
-                                LogDirection::Sys => ("SYS *", self.palette.accent_amber),
-                            };
-                            ui.label(
-                                RichText::new(format!(
-                                    "[{}] {}  {}",
-                                    entry.timestamp, arrow, entry.text
-                                ))
-                                .monospace()
-                                .size(11.5)
-                                .color(col),
-                            );
-                        }
-                    });
-            });
-
-        ui.add_space(12.0);
-        section_heading(ui, &self.palette, "CONNECTION & SAFETY PREFERENCES");
-        ui.add_space(6.0);
-
-        self.palette.well_frame().show(ui, |ui| {
-            let limit_txt = format!("VOL {}", self.config.volume_soft_limit);
-            if let Some(new_limit) = unipolar_fader(
-                ui,
-                &self.palette,
-                "SOFT LIMIT",
-                self.config.volume_soft_limit,
-                10,
-                60,
-                &limit_txt,
-                true,
-            ) {
-                self.config.volume_soft_limit = new_limit;
-                self.config.save();
-            }
-        });
-
-        ui.add_space(12.0);
-        section_heading(ui, &self.palette, "INPUT WIRE CODE OVERRIDES (SI...)");
-        ui.add_space(6.0);
-
-        self.palette.well_frame().show(ui, |ui| {
-            ui.label(
-                RichText::new("Customize the SI parameter sent for each M-CR510 input if your firmware uses an alias (e.g. AUXD vs DIGITALIN).")
-                    .size(11.0)
-                    .color(self.palette.text_secondary),
-            );
-            ui.add_space(6.0);
-
-            let mut edited = false;
-            egui::Grid::new("input_override_grid")
-                .num_columns(4)
-                .spacing([14.0, 6.0])
-                .show(ui, |ui| {
-                    let fields: [(&str, &mut String); 9] = [
-                        (
-                            "Internet Radio",
-                            &mut self.config.input_overrides.internet_radio,
-                        ),
-                        ("Music Server", &mut self.config.input_overrides.music_server),
-                        ("Spotify", &mut self.config.input_overrides.spotify),
-                        ("AirPlay", &mut self.config.input_overrides.airplay),
-                        ("USB Front", &mut self.config.input_overrides.usb_front),
-                        ("USB Rear", &mut self.config.input_overrides.usb_rear),
-                        ("Optical In", &mut self.config.input_overrides.optical_in),
-                        ("Analog In", &mut self.config.input_overrides.analog_in),
-                        ("Favorites", &mut self.config.input_overrides.favorites),
-                    ];
-                    for (idx, (label, val)) in fields.into_iter().enumerate() {
-                        ui.label(RichText::new(label).size(11.5));
-                        if ui
-                            .add_sized(
-                                [110.0, 26.0],
-                                egui::TextEdit::singleline(val).font(FontId::monospace(11.5)),
+                    ui.add_space(4.0);
+                    if let Some(last) = self.logs.back() {
+                        let arrow = match last.direction {
+                            LogDirection::Tx => "TX",
+                            LogDirection::Rx => "RX",
+                            LogDirection::Sys => "SYS",
+                        };
+                        let preview = format!("[{}] {}: {}", last.timestamp, arrow, last.text);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(preview)
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(self.palette.text_muted),
                             )
-                            .changed()
+                            .truncate(),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("Ready — click ^ CONSOLE or press F12")
+                                .monospace()
+                                .size(10.5)
+                                .color(self.palette.text_muted),
+                        );
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let badge = if self.demo_mode {
+                            "DEMO"
+                        } else if self.connected {
+                            "LINKED"
+                        } else {
+                            "OFFLINE"
+                        };
+                        let badge_col = if self.demo_mode {
+                            self.palette.accent_amber
+                        } else if self.connected {
+                            self.palette.led_green
+                        } else {
+                            self.palette.text_muted
+                        };
+                        ui.label(
+                            RichText::new(badge)
+                                .monospace()
+                                .size(10.0)
+                                .strong()
+                                .color(badge_col),
+                        );
+                    });
+                });
+
+                if self.console_open {
+                    ui.add_space(4.0);
+                    let sep_rect = ui.available_rect_before_wrap();
+                    ui.painter().line_segment(
+                        [
+                            egui::Pos2::new(sep_rect.left(), sep_rect.top()),
+                            egui::Pos2::new(sep_rect.right(), sep_rect.top()),
+                        ],
+                        Stroke::new(1.0_f32, self.palette.border_subtle),
+                    );
+                    ui.add_space(5.0);
+
+                    ui.horizontal(|ui| {
+                        let enter_hit = ui
+                            .add_sized(
+                                [280.0, 26.0],
+                                egui::TextEdit::singleline(&mut self.raw_cmd_input)
+                                    .hint_text("Raw command (e.g. PW?, SIIRADIO, MV25)")
+                                    .font(FontId::monospace(11.5)),
+                            )
+                            .lost_focus()
+                            && ui.input(|i| i.key_pressed(Key::Enter));
+
+                        if (hw_button(
+                            ui,
+                            &self.palette,
+                            "Send",
+                            66.0,
+                            26.0,
+                            false,
+                            self.connected,
+                        )
+                        .clicked()
+                            || enter_hit)
+                            && !self.raw_cmd_input.trim().is_empty()
                         {
-                            edited = true;
+                            let cmd = self.raw_cmd_input.trim().to_string();
+                            self.send_cmd(cmd);
+                            self.raw_cmd_input.clear();
                         }
-                        if idx % 2 == 1 {
-                            ui.end_row();
+
+                        if hw_button(ui, &self.palette, "Clear", 66.0, 26.0, false, true).clicked()
+                        {
+                            self.logs.clear();
+                        }
+                        ui.checkbox(&mut self.log_auto_scroll, "Auto-scroll");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("v{}", env!("APP_VERSION_FULL")))
+                                    .size(10.0)
+                                    .monospace()
+                                    .color(self.palette.text_muted),
+                            );
+                        });
+                    });
+
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(self.palette.oled_bg)
+                        .stroke(Stroke::new(1.0_f32, self.palette.oled_border))
+                        .corner_radius(CornerRadius::same(3))
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("telnet_log_scroll")
+                                .max_height(138.0)
+                                .min_scrolled_height(138.0)
+                                .stick_to_bottom(self.log_auto_scroll)
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    for entry in &self.logs {
+                                        let (arrow, col) = match entry.direction {
+                                            LogDirection::Tx => ("TX ->", self.palette.accent_brass),
+                                            LogDirection::Rx => ("RX <-", self.palette.oled_text),
+                                            LogDirection::Sys => ("SYS *", self.palette.accent_amber),
+                                        };
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "[{}] {}  {}",
+                                                entry.timestamp, arrow, entry.text
+                                            ))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(col),
+                                        );
+                                    }
+                                });
+                        });
+                }
+            });
+    }
+
+    fn render_setup_window(&mut self, ctx: &egui::Context) {
+        if !self.show_setup {
+            return;
+        }
+        let mut open = self.show_setup;
+        egui::Window::new("Setup & Preferences")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(470.0)
+            .show(ctx, |ui| {
+                section_heading(ui, &self.palette, "UTILITIES & DISPLAY");
+                ui.add_space(4.0);
+                ui.columns(4, |cols| {
+                    if hw_button(&mut cols[0], &self.palette, "Scan LAN", 0.0, 28.0, false, true)
+                        .clicked()
+                    {
+                        self.show_discovery = true;
+                        self.scanning_lan = true;
+                        self.discovered.clear();
+                        self.discovery_rx = Some(scan_lan_async(ctx.clone()));
+                    }
+                    if hw_button(
+                        &mut cols[1],
+                        &self.palette,
+                        "Sync",
+                        0.0,
+                        28.0,
+                        false,
+                        self.connected,
+                    )
+                    .on_hover_text("Query all receiver parameters")
+                    .clicked()
+                    {
+                        self.telnet.send(ClientAction::QueryAll);
+                    }
+                    let theme_txt = match self.config.theme {
+                        ThemeKind::Graphite => "Graphite",
+                        ThemeKind::Silver => "Silver",
+                    };
+                    if hw_button(&mut cols[2], &self.palette, theme_txt, 0.0, 28.0, false, true)
+                        .on_hover_text("Switch hardware finish (Graphite / Silver)")
+                        .clicked()
+                    {
+                        self.config.theme = match self.config.theme {
+                            ThemeKind::Graphite => ThemeKind::Silver,
+                            ThemeKind::Silver => ThemeKind::Graphite,
+                        };
+                        self.palette = HardwarePalette::from_kind(self.config.theme);
+                        self.palette.apply_to_ctx(ctx);
+                        if self.persist_theme {
+                            self.config.save();
+                        }
+                    }
+                    if hw_button(
+                        &mut cols[3],
+                        &self.palette,
+                        if self.demo_mode { "Exit Demo" } else { "Demo" },
+                        0.0,
+                        28.0,
+                        self.demo_mode,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        if self.demo_mode {
+                            self.telnet.send(ClientAction::Disconnect);
+                        } else {
+                            self.telnet.send(ClientAction::StartDemo);
                         }
                     }
                 });
 
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if hw_button(
-                    ui,
-                    &self.palette,
-                    "Reset Defaults",
-                    126.0,
-                    32.0,
-                    false,
-                    true,
-                )
-                .clicked()
-                {
-                    self.config.input_overrides = InputCodeMap::default();
-                    edited = true;
-                }
-            });
+                ui.add_space(8.0);
+                section_heading(ui, &self.palette, "CONNECTION & SAFETY PREFERENCES");
+                ui.add_space(4.0);
+                self.palette.well_frame().show(ui, |ui| {
+                    let limit_txt = format!("VOL {}", self.config.volume_soft_limit);
+                    if let Some(new_limit) = unipolar_fader(
+                        ui,
+                        &self.palette,
+                        "SOFT LIMIT",
+                        self.config.volume_soft_limit,
+                        10,
+                        60,
+                        &limit_txt,
+                        true,
+                    ) {
+                        self.config.volume_soft_limit = new_limit;
+                        self.config.save();
+                    }
+                });
 
-            if edited {
-                self.config.save();
-                self.telnet
-                    .send(ClientAction::UpdateInputMap(self.config.input_overrides.clone()));
-            }
-        });
+                ui.add_space(8.0);
+                section_heading(ui, &self.palette, "INPUT WIRE CODE OVERRIDES (SI...)");
+                ui.add_space(4.0);
+                self.palette.well_frame().show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Customize the SI parameter sent for each input if your firmware uses an alias.")
+                            .size(10.5)
+                            .color(self.palette.text_secondary),
+                    );
+                    ui.add_space(4.0);
+
+                    let mut edited = false;
+                    egui::Grid::new("input_override_grid")
+                        .num_columns(4)
+                        .spacing([10.0, 4.0])
+                        .show(ui, |ui| {
+                            let fields: [(&str, &mut String); 9] = [
+                                (
+                                    "Internet Radio",
+                                    &mut self.config.input_overrides.internet_radio,
+                                ),
+                                ("Music Server", &mut self.config.input_overrides.music_server),
+                                ("Spotify", &mut self.config.input_overrides.spotify),
+                                ("AirPlay", &mut self.config.input_overrides.airplay),
+                                ("USB Front", &mut self.config.input_overrides.usb_front),
+                                ("USB Rear", &mut self.config.input_overrides.usb_rear),
+                                ("Optical In", &mut self.config.input_overrides.optical_in),
+                                ("Analog In", &mut self.config.input_overrides.analog_in),
+                                ("Favorites", &mut self.config.input_overrides.favorites),
+                            ];
+                            for (idx, (label, val)) in fields.into_iter().enumerate() {
+                                ui.label(RichText::new(label).size(11.0));
+                                if ui
+                                    .add_sized(
+                                        [96.0, 24.0],
+                                        egui::TextEdit::singleline(val).font(FontId::monospace(11.0)),
+                                    )
+                                    .changed()
+                                {
+                                    edited = true;
+                                }
+                                if idx % 2 == 1 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        if hw_button(
+                            ui,
+                            &self.palette,
+                            "Reset Defaults",
+                            114.0,
+                            26.0,
+                            false,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.config.input_overrides = InputCodeMap::default();
+                            edited = true;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("v{}", env!("APP_VERSION_FULL")))
+                                    .size(10.0)
+                                    .monospace()
+                                    .color(self.palette.text_muted),
+                            );
+                        });
+                    });
+
+                    if edited {
+                        self.config.save();
+                        self.telnet
+                            .send(ClientAction::UpdateInputMap(self.config.input_overrides.clone()));
+                    }
+                });
+            });
+        self.show_setup = open;
     }
 
     fn render_discovery_window(&mut self, ctx: &egui::Context) {
@@ -1921,24 +2077,26 @@ impl eframe::App for MarantzApp {
         }
 
         self.render_header(ctx);
+        self.render_console_drawer(ctx);
+        self.render_setup_window(ctx);
         self.render_discovery_window(ctx);
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(self.palette.chassis_bg)
-                    .inner_margin(Margin::same(12)),
+                    .inner_margin(Margin::same(8)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(
-                        Vec2::new(316.0, ui.available_height()),
+                        Vec2::new(246.0, ui.available_height()),
                         Layout::top_down(Align::Min),
                         |ui| {
                             self.render_left_deck(ui);
                         },
                     );
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
                     ui.allocate_ui_with_layout(
                         Vec2::new(ui.available_width(), ui.available_height()),
                         Layout::top_down(Align::Min),

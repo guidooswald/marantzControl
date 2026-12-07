@@ -90,14 +90,25 @@ fn load_industrial_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+pub const DEFAULT_WINDOW_WIDTH: f32 = 820.0;
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 540.0;
+pub const CONSOLE_DRAWER_HEIGHT: f32 = 210.0;
+pub const MIN_WINDOW_WIDTH: f32 = 760.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 510.0;
+
 fn main() -> eframe::Result<()> {
     let launch_opts = LaunchOptions::from_args();
+    let initial_height = if launch_opts.tab_override.as_deref() == Some("console") {
+        DEFAULT_WINDOW_HEIGHT + CONSOLE_DRAWER_HEIGHT
+    } else {
+        DEFAULT_WINDOW_HEIGHT
+    };
 
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title(format!("Marantz M-CR510 Control · v{}", env!("APP_VERSION_SHORT")))
-            .with_inner_size([1140.0, 730.0])
-            .with_min_inner_size([1020.0, 640.0]),
+            .with_inner_size([DEFAULT_WINDOW_WIDTH, initial_height])
+            .with_min_inner_size([MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT]),
         ..Default::default()
     };
 
