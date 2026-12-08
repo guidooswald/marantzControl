@@ -394,6 +394,24 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     }
 }
 
+/// Chooses the cleanest `http://` URL for the M-CR510 DLNA parser after validating redirects.
+///
+/// Many CDN redirectors (e.g. `dispatcher.rndfnk.com`) return tokenized target URLs containing `&`
+/// query parameters; the M-CR510's BridgeCo SOAP XML parser fails to unescape `&amp;` inside
+/// `CurrentURI` / `TrackMetaData` and sends literal `&amp;` in the HTTP GET, causing `HTTP 401` /
+/// `Server Error`. Keeping the clean original URL lets the receiver follow the redirect directly.
+pub fn choose_playback_url(original: &str, validated: &str) -> String {
+    let orig = original.trim();
+    if orig.starts_with("http://")
+        && !orig.contains('&')
+        && (validated.contains('&') || validated.contains('?'))
+    {
+        orig.to_string()
+    } else {
+        validated.to_string()
+    }
+}
+
 /// Pushes an `http://` web radio stream to the M-CR510 via UPnP `AVTransport` (`Stop` -> `SetAVTransportURI` -> `Play`).
 pub fn push_radio_stream<F: FnMut(HttpLogKind, String)>(
     host: &str,
@@ -403,7 +421,8 @@ pub fn push_radio_stream<F: FnMut(HttpLogKind, String)>(
     codec: &str,
     mut on_log: F,
 ) -> Result<String, String> {
-    let final_url = resolve_http_stream_url(stream_url)?;
+    let validated = resolve_http_stream_url(stream_url)?;
+    let final_url = choose_playback_url(stream_url, &validated);
     let clean_title = if title.trim().is_empty() {
         "Web Radio"
     } else {
@@ -560,6 +579,19 @@ mod tests {
             .expect_err("https must be rejected");
         assert!(err.contains("HTTPS"));
         assert!(err.contains("M-CR510"));
+    }
+
+    #[test]
+    fn prefers_clean_original_url_over_tokenized_redirect() {
+        let orig = "http://dispatcher.rndfnk.com/br/br24/live/mp3/mid";
+        let tokenized = "http://f131.rndfnk.com/ard/br/br24/live/mp3/128/stream.mp3?cid=1&sid=2&token=3";
+        assert_eq!(choose_playback_url(orig, tokenized), orig);
+
+        let clean_redirect = "http://icecast.radiofrance.fr/franceinter-midfi.mp3";
+        assert_eq!(
+            choose_playback_url("http://direct.franceinter.fr/live/franceinter-midfi.mp3", clean_redirect),
+            clean_redirect
+        );
     }
 
     #[test]

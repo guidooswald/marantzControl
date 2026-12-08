@@ -193,26 +193,44 @@ pub fn apply_window_theme(
 ) {
 }
 
-/// Rejects non-HTTPS URLs, whitespace, and control characters before handing a URL to the OS shell.
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-fn is_safe_https_url(url: &str) -> bool {
-    url.starts_with("https://")
-        && url.len() > "https://".len()
+fn is_safe_url_with_scheme(url: &str, scheme: &str) -> bool {
+    url.starts_with(scheme)
+        && url.len() > scheme.len()
         && !url
             .chars()
             .any(|c| (c as u32) < 0x20 || c as u32 == 0x7F || c.is_ascii_whitespace())
 }
 
+/// Rejects non-HTTPS URLs, whitespace, and control characters before handing a URL to the OS shell.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn is_safe_https_url(url: &str) -> bool {
+    is_safe_url_with_scheme(url, "https://")
+}
+
+/// Accepts validated `https://` or `http://` web URLs for opening station homepages in a browser.
+pub fn is_safe_web_url(url: &str) -> bool {
+    is_safe_url_with_scheme(url, "https://") || is_safe_url_with_scheme(url, "http://")
+}
+
 /// Opens a validated `https://` URL in the user's default Windows browser via `ShellExecuteW`.
-#[cfg(target_os = "windows")]
 pub fn open_https_url(url: &str) {
+    if is_safe_https_url(url) {
+        launch_shell_url(url);
+    }
+}
+
+/// Opens a validated `https://` or `http://` web URL in the user's default Windows browser.
+pub fn open_web_url(url: &str) {
+    if is_safe_web_url(url) {
+        launch_shell_url(url);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn launch_shell_url(url: &str) {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
-
-    if !is_safe_https_url(url) {
-        return;
-    }
 
     const SW_SHOWNORMAL: i32 = 1;
 
@@ -244,9 +262,9 @@ pub fn open_https_url(url: &str) {
     }
 }
 
-/// Non-Windows stub for opening documentation/repository links.
+/// Non-Windows stub for opening validated web links.
 #[cfg(not(target_os = "windows"))]
-pub fn open_https_url(_url: &str) {}
+fn launch_shell_url(_url: &str) {}
 
 #[cfg(test)]
 mod tests {
@@ -317,5 +335,15 @@ mod tests {
         assert!(!is_safe_https_url("https://"));
         assert!(!is_safe_https_url("https://example.com/a b"));
         assert!(!is_safe_https_url("https://example.com/\r\ncalc"));
+    }
+
+    #[test]
+    fn validates_http_and_https_web_urls() {
+        assert!(is_safe_web_url("http://www.radioswissjazz.ch"));
+        assert!(is_safe_web_url("https://www.br.de/radio/br24/"));
+        assert!(!is_safe_web_url("http://"));
+        assert!(!is_safe_web_url("javascript:alert(1)"));
+        assert!(!is_safe_web_url("file:///C:/Windows/System32/cmd.exe"));
+        assert!(!is_safe_web_url("http://example.com/bad url"));
     }
 }

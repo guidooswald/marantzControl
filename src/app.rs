@@ -2913,21 +2913,31 @@ impl MarantzApp {
                                 .min(group.variants.len().saturating_sub(1));
                             let active_var = group.variants[var_idx].clone();
                             let is_saved = self.is_url_bookmarked(&active_var.url);
+                            let panel_inner_w = (right_w - 18.0).max(240.0);
 
                             egui::ScrollArea::vertical()
                                 .id_salt("radio_station_detail")
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
+                                    ui.set_min_width(panel_inner_w);
+                                    ui.set_max_width(panel_inner_w);
                                     ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.set_max_width((ui.available_width() - 96.0).max(120.0));
-                                            ui.label(
-                                                RichText::new(&group.name)
-                                                    .size(15.5)
-                                                    .strong()
-                                                    .color(self.palette.text_primary),
-                                            );
-                                        });
+                                        let title_w = (panel_inner_w - 92.0).max(120.0);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(title_w, 0.0),
+                                            Layout::top_down(Align::Min),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&group.name)
+                                                            .size(15.5)
+                                                            .strong()
+                                                            .color(self.palette.text_primary),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            },
+                                        );
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                             let star_lbl = if is_saved { "★ Saved" } else { "☆ Save" };
                                             if hw_button(
@@ -2948,7 +2958,11 @@ impl MarantzApp {
                                     });
 
                                     ui.add_space(6.0);
+                                    let desc_inner_w = (panel_inner_w - 16.0).max(200.0);
+                                    let val_w = (desc_inner_w - 78.0).max(110.0);
                                     self.palette.well_frame().show(ui, |ui| {
+                                        ui.set_min_width(desc_inner_w);
+                                        ui.set_max_width(desc_inner_w);
                                         section_heading(ui, &self.palette, "STATION DESCRIPTION");
                                         ui.add_space(3.0);
 
@@ -2966,55 +2980,82 @@ impl MarantzApp {
                                                 if !location.is_empty() {
                                                     has_meta = true;
                                                     ui.label(RichText::new("Location:").size(10.5).color(self.palette.text_muted));
-                                                    ui.label(RichText::new(location).size(10.5));
+                                                    ui.allocate_ui_with_layout(Vec2::new(val_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                                                        ui.add(egui::Label::new(RichText::new(location).size(10.5)).wrap());
+                                                    });
                                                     ui.end_row();
                                                 }
                                                 if !group.language.is_empty() {
                                                     has_meta = true;
                                                     ui.label(RichText::new("Language:").size(10.5).color(self.palette.text_muted));
-                                                    ui.label(RichText::new(&group.language).size(10.5));
+                                                    ui.allocate_ui_with_layout(Vec2::new(val_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                                                        ui.add(egui::Label::new(RichText::new(&group.language).size(10.5)).wrap());
+                                                    });
                                                     ui.end_row();
                                                 }
                                                 if !group.tags.is_empty() {
                                                     has_meta = true;
                                                     ui.label(RichText::new("Genres:").size(10.5).color(self.palette.text_muted));
-                                                    ui.label(RichText::new(group.joined_tags()).size(10.5).color(self.palette.text_secondary));
+                                                    ui.allocate_ui_with_layout(Vec2::new(val_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(group.joined_tags())
+                                                                    .size(10.5)
+                                                                    .color(self.palette.text_secondary),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    });
                                                     ui.end_row();
                                                 }
                                                 if group.total_clicks > 0 || group.total_votes > 0 {
                                                     has_meta = true;
                                                     ui.label(RichText::new("Directory:").size(10.5).color(self.palette.text_muted));
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "{} plays · {} votes",
-                                                            group.total_clicks, group.total_votes
-                                                        ))
-                                                        .size(10.5)
-                                                        .color(self.palette.text_secondary),
-                                                    );
+                                                    ui.allocate_ui_with_layout(Vec2::new(val_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(format!(
+                                                                    "{} plays · {} votes",
+                                                                    group.total_clicks, group.total_votes
+                                                                ))
+                                                                .size(10.5)
+                                                                .color(self.palette.text_secondary),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    });
                                                     ui.end_row();
                                                 }
                                                 if !group.homepage.is_empty() {
                                                     has_meta = true;
                                                     ui.label(RichText::new("Website:").size(10.5).color(self.palette.text_muted));
-                                                    if group.homepage.starts_with("https://") {
-                                                        if ui
-                                                            .link(
-                                                                RichText::new(format!("{} ↗", group.homepage))
-                                                                    .size(10.5)
-                                                                    .color(self.palette.accent_brass),
+                                                    let max_url_chars = ((val_w / 6.0) as usize).clamp(20, 56);
+                                                    let short_url = shorten_url_for_display(&group.homepage, max_url_chars);
+                                                    ui.allocate_ui_with_layout(Vec2::new(val_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                                                        if crate::win_chrome::is_safe_web_url(&group.homepage) {
+                                                            if ui
+                                                                .link(
+                                                                    RichText::new(format!("{short_url} ↗"))
+                                                                        .size(10.5)
+                                                                        .color(self.palette.accent_brass),
+                                                                )
+                                                                .on_hover_text(&group.homepage)
+                                                                .clicked()
+                                                            {
+                                                                crate::win_chrome::open_web_url(&group.homepage);
+                                                            }
+                                                        } else {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(short_url)
+                                                                        .size(10.5)
+                                                                        .color(self.palette.text_muted),
+                                                                )
+                                                                .truncate(),
                                                             )
-                                                            .clicked()
-                                                        {
-                                                            crate::win_chrome::open_https_url(&group.homepage);
+                                                            .on_hover_text(&group.homepage);
                                                         }
-                                                    } else {
-                                                        ui.label(
-                                                            RichText::new(&group.homepage)
-                                                                .size(10.5)
-                                                                .color(self.palette.text_muted),
-                                                        );
-                                                    }
+                                                    });
                                                     ui.end_row();
                                                 }
                                             });
@@ -3075,11 +3116,14 @@ impl MarantzApp {
                                     }
 
                                     ui.add_space(2.0);
-                                    ui.label(
-                                        RichText::new(format!("Stream URL: {}", active_var.url))
-                                            .monospace()
-                                            .size(9.5)
-                                            .color(self.palette.text_muted),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("Stream URL: {}", active_var.url))
+                                                .monospace()
+                                                .size(9.5)
+                                                .color(self.palette.text_muted),
+                                        )
+                                        .truncate(),
                                     )
                                     .on_hover_text(&active_var.url);
 
@@ -3325,4 +3369,15 @@ fn save_color_image_bmp(path: &str, image: &egui::ColorImage) -> std::io::Result
 
     let mut f = std::fs::File::create(path)?;
     f.write_all(&out)
+}
+
+/// Shortens long display URLs smoothly to fit inside narrow description columns without wrapping offscreen.
+fn shorten_url_for_display(url: &str, max_chars: usize) -> String {
+    let trimmed = url.trim();
+    if trimmed.chars().count() <= max_chars || max_chars < 8 {
+        return trimmed.to_string();
+    }
+    let mut s: String = trimmed.chars().take(max_chars - 1).collect();
+    s.push('…');
+    s
 }
