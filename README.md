@@ -1,6 +1,6 @@
 # Marantz M-CR510 Control
 
-A standalone, single-file native Windows controller for the **Marantz M-CR510 (Melody Stream)** over TCP Port 23 (Telnet) and Port 80 (HTTP/1.0 XML).
+A standalone, single-file native Windows controller for the **Marantz M-CR510 (Melody Stream)** over TCP Port 23 (Telnet), Port 80 (HTTP/1.0 XML), and Port 8080 (UPnP/DLNA Web Radio streaming).
 
 **Install on Windows:** [Get marantzControl from the Microsoft Store](https://apps.microsoft.com/store/detail/9NQHKH5X6Z0K?cid=DevShareMCLPCS)  
 **Need help?** [Troubleshooting Guide](TROUBLESHOOTING.md) (Port 80 freezes, connection errors, Favorites drift & device tips)
@@ -30,9 +30,20 @@ To allow remote control and power-on from standby over the network, enable **Net
   - **Input Source Matrix**: Internet Radio, Music Server (DLNA), Spotify, AirPlay, USB Front, USB Rear, Optical In, Analog In, and Favorites, with customizable `SI` wire-code overrides.
   - **Live OSD Sync & Browser**: Polls `/goform/formNetAudio_StatusXml.xml` (default `15 s` focused, throttled `3×` in background, paused when minimized, exponential backoff on Port 80 stalls, with optional `AppCommand.xml` enrichment on connect / manual `SYNC OSD`) and Telnet `NSE`/`NSA` fallback plus multi-pass XML/HTML + UTF-8 mojibake decoding (handles double-escaped `&amp;apos;` and accented European radio metadata). Includes a **SYNC OSD** button and single coalesced follow-ups on station recall and D-Pad navigation (`NS90`–`NS94`, `NS9X`/`NS9Y`), plus transport controls (`NS9A`–`NS9G`).
   - **Tone & Audio**: Source Direct (`PSSDI`), Dynamic Bass Boost (`PSSDB`), pixel-aligned Bass (`PSBAS`), Treble (`PSTRE`), Balance (`PSBAL`) faders, and Speaker Response (`PSSP`).
-  - **Favorites (01–50)**: Live preset bank fetched via `FV ?`, spacious 2-column station grid (`Show Filled` / `Show All 01–50`), quick **FAV CALL — RECALL PRESETS** jump button, preset recall via `/goform/formiPhoneAppFavorite_Call.xml` with Telnet `FV xx` fallback, store (`FVMEM xx`), add current (`FV MEM`), and custom local preset labels.
+  - **Favorites (01–50)**: Live preset bank fetched via `FV ?`, spacious 2-column station grid (`Show Filled` / `Show All`), quick **FAV CALL** and **WEB RADIO** buttons, preset recall via `/goform/formiPhoneAppFavorite_Call.xml` with Telnet `FV xx` fallback, **`Recall` / `Store`** toggle (`FVMEM xx`), **`Add Current`** (`FV MEM`), and custom local preset labels.
+  - **In-App Web Radio Browser (`960×620`)**: Separate larger window querying the free, open-source **[Radio Browser](https://www.radio-browser.info/)** community directory (`radio-browser.info`, no API key required via native Windows `WinHTTP`). Filter by station name, genre/tag, country, minimum bitrate, codec (`MP3` / `FLAC`), sort order, and **`M-CR510 compatible`** mode (automatically hides `HTTPS`, `HLS`, and raw ADTS `AAC` feeds that trigger `File Format Error` on the 2013 M-CR510). Multi-quality streams for the same station are grouped together with the highest compatible quality (`[BEST]`) selected by default, with local bookmarks (`★ Saved`) and one-click UPnP port `8080` playback.
   - **Display & Timers**: Front OLED Dimmer (`DIM BRI/DIM/DAR/OFF/SEL`), Front Panel Illumination (`IL WHITE/BLUE/GREEN/ORANGE/OFF`), Sleep Timer (`SLP...`), Once Timer (`TOON/TOOFF`, `TSONCE`), and Everyday Timer (`TEON/TEOFF`, `TSEVERY`).
   - **Offline Demo Mode**: Built-in M-CR510 simulator (under **Setup**) for testing without hardware.
+
+## Web Radio Browser — How It Works
+
+Because Marantz's legacy vTuner portal (`radiomarantz.com`) is gated behind a third-party subscription, **marantzControl** includes a built-in **Web Radio Browser** window powered by the free open-source **[Radio Browser](https://www.radio-browser.info/)** directory:
+
+1. **Open the Browser:** Click **`WEB RADIO`** at the bottom-right of **SOURCES** or **`Web Radio`** in the **FAVORITES** toolbar to open the larger `960 × 620` station window.
+2. **Search & Filter:** Filter by station name, genre/tag, country, minimum quality (`128k+`, `192k+`, `256k+`, `FLAC`), or codec (`All`, `MP3`, `FLAC`). Keep **`M-CR510 compatible`** checked to show only plain `http://` **MP3 / FLAC / WAV / WMA** streams that the 2013 M-CR510 DLNA engine can decode (uncheck it to inspect why an `HTTPS`, `HLS`, or raw ADTS `AAC` variant is excluded).
+3. **Automatic Best Quality:** Multiple feeds for the same station are grouped into one entry with all available bitrates/codecs listed on the right and the highest compatible quality (**`[BEST]`**) selected automatically.
+4. **Start Playback:** Click **▶ Start Stream on M-CR510** (or double-click a station). The app resolves HTTP redirects, checks the stream's `Content-Type` header, and pushes the stream to the receiver's DLNA MediaRenderer (`Port 8080 /AVTransport/ctrl` → `SetAVTransportURI` + `Play`). Live ICY track metadata updates automatically in the app OLED.
+5. **Local Bookmarks vs. Hardware `FV01`–`FV50`:** Because UPnP streams play through `Media Server` rather than the unit's internal `Internet Radio` preset database, use **☆ Save / ★ Saved** inside the Web Radio Browser to bookmark stations locally in `config.json`. *(If you want standalone hardware `FV01`–`FV50` presets usable from the physical remote when your PC is off, see [Troubleshooting](TROUBLESHOOTING.md#6-web-radio-browser-file-format-error-missing-stations--bookmarks).)*
 
 ## Screenshots
 
@@ -44,6 +55,9 @@ To allow remote control and power-on from standby over the network, enable **Net
 
 ### Display, Illumination & Schedule Timers (Champagne Silver)
 ![Display and Schedule Timers](docs/screenshots/timers-silver.png)
+
+### Web Radio Browser (Anodized Graphite)
+![Web Radio Browser](docs/screenshots/radio-browser-graphite.png)
 
 ### Favorites Preset Bank 01–50 (Anodized Graphite)
 ![Favorites Preset Bank](docs/screenshots/favorites-graphite.png)
@@ -73,7 +87,7 @@ To run in portable mode (e.g., from a USB drive), create an empty `marantz-cr510
 
 - `--demo` — Launch with the built-in offline M-CR510 simulator active.
 - `--theme graphite|silver` — Override the hardware finish for the session.
-- `--tab sources|tone|favorites|timers|console` — Open a specific workspace tab on launch.
+- `--tab sources|tone|favorites|timers|console|radio` — Open a specific workspace tab, Console drawer, or the Web Radio Browser on launch.
 
 ## Building from Source
 
@@ -102,7 +116,7 @@ To package a Microsoft Store-ready `.msix` installer from source (requires the W
 
 ## Security & Privacy
 
-The Marantz M-CR510 exposes cleartext Telnet (port 23) and HTTP (port 80) control without authentication, so use this app only on a trusted private home LAN. See [`SECURITY.md`](SECURITY.md) for the security audit report and [`PRIVACY.md`](PRIVACY.md) for the Privacy Policy (zero telemetry, local LAN communication only).
+The Marantz M-CR510 exposes cleartext Telnet (port 23), HTTP (port 80), and UPnP MediaRenderer control (port 8080) without authentication, so use this app only on a trusted private home LAN. When you explicitly open the optional **Web Radio Browser**, the app queries the free open-source **[Radio Browser](https://www.radio-browser.info/)** API (`*.api.radio-browser.info`) over HTTPS with zero telemetry or tracking. See [`SECURITY.md`](SECURITY.md) for the security audit report and [`PRIVACY.md`](PRIVACY.md) for the Privacy Policy.
 
 ## License
 
