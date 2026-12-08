@@ -87,9 +87,9 @@ pub fn unsupported_stream_content_type(ct: &str) -> Option<&'static str> {
     }
 }
 
-/// Verifies a stream URL uses plain `http://`, follows redirects to catch `https://` upgrades,
-/// and rejects unsupported MIME types (such as raw ADTS AAC) that trigger `File Format Error`.
-pub fn resolve_http_stream_url(url: &str) -> Result<String, String> {
+/// Validates an `http://` audio URL through up to 5 HTTP redirects, catching `https://` upgrades
+/// and unsupported `Content-Type` streams (`audio/aac`, `audio/ogg`, HLS), and returns the hop chain.
+pub fn resolve_http_stream_chain(url: &str) -> Result<Vec<String>, String> {
     let mut current = url.trim().to_string();
     if current.starts_with("https://") {
         return Err(
@@ -101,10 +101,11 @@ pub fn resolve_http_stream_url(url: &str) -> Result<String, String> {
         return Err("Only http:// audio streams can be pushed directly to the M-CR510.".to_string());
     }
 
+    let mut hops = vec![current.clone()];
     for _ in 0..MAX_REDIRECT_HOPS {
         let Some((status, location, content_type)) = probe_http_redirect(&current) else {
-            // Transient probe error/timeout: still return the current http:// URL to attempt playback.
-            return Ok(current);
+            // Transient probe error/timeout: still return the validated http:// hops collected so far.
+            return Ok(hops);
         };
         if !matches!(status, 301 | 302 | 303 | 307 | 308) {
             if let Some(ct) = content_type.as_deref()
@@ -114,10 +115,10 @@ pub fn resolve_http_stream_url(url: &str) -> Result<String, String> {
                     "This stream serves {label}, which the M-CR510 DLNA renderer cannot play (File Format Error). Try an MP3 or FLAC quality or another station."
                 ));
             }
-            return Ok(current);
+            return Ok(hops);
         }
         let Some(loc) = location else {
-            return Ok(current);
+            return Ok(hops);
         };
         let next = resolve_redirect_target(&current, &loc);
         if next.starts_with("https://") {
@@ -126,13 +127,21 @@ pub fn resolve_http_stream_url(url: &str) -> Result<String, String> {
                     .to_string(),
             );
         }
-        if !next.starts_with("http://") || next == current {
-            return Ok(current);
+        if !next.starts_with("http://") || hops.contains(&next) {
+            return Ok(hops);
         }
+        hops.push(next.clone());
         current = next;
     }
 
-    Ok(current)
+    Ok(hops)
+}
+
+/// Validates an `http://` audio URL and returns the cleanest compatible playback URL along its redirect chain.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn resolve_http_stream_url(url: &str) -> Result<String, String> {
+    let hops = resolve_http_stream_chain(url)?;
+    Ok(choose_best_hop_url(&hops))
 }
 
 fn resolve_redirect_target(base_url: &str, location: &str) -> String {
@@ -394,22 +403,49 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     }
 }
 
-/// Chooses the cleanest `http://` URL for the M-CR510 DLNA parser after validating redirects.
+/// Chooses the cleanest `http://` URL from a validated redirect chain for the M-CR510 DLNA parser.
 ///
-/// Many CDN redirectors (e.g. `dispatcher.rndfnk.com`) return tokenized target URLs containing `&`
-/// query parameters; the M-CR510's BridgeCo SOAP XML parser fails to unescape `&amp;` inside
-/// `CurrentURI` / `TrackMetaData` and sends literal `&amp;` in the HTTP GET, causing `HTTP 401` /
-/// `Server Error`. Keeping the clean original URL lets the receiver follow the redirect directly.
-pub fn choose_playback_url(original: &str, validated: &str) -> String {
-    let orig = original.trim();
-    if orig.starts_with("http://")
-        && !orig.contains('&')
-        && (validated.contains('&') || validated.contains('?'))
-    {
-        orig.to_string()
-    } else {
-        validated.to_string()
+/// The M-CR510's BridgeCo SOAP XML parser fails to unescape `&amp;` inside `CurrentURI` /
+/// `TrackMetaData` and sends literal `&amp;` in the HTTP GET (causing `HTTP 401` / `Server Error` on
+/// tokenized CDN streams such as `rndfnk.com`). Selecting an intermediate un-tokenized hop without
+/// `&` lets the receiver follow the final redirect directly with fresh tokens.
+pub fn choose_best_hop_url(hops: &[String]) -> String {
+    hops.iter()
+        .enumerate()
+        .max_by_key(|(idx, url)| {
+            let lower = url.to_ascii_lowercase();
+            let not_playlist =
+                !lower.ends_with(".m3u") && !lower.ends_with(".m3u8") && !lower.ends_with(".pls");
+            let no_amp = !url.contains('&');
+            let no_token_param = !lower.contains("token=") && !lower.contains("sid=");
+            (not_playlist, no_amp, no_token_param, *idx)
+        })
+        .map(|(_, url)| url.clone())
+        .unwrap_or_default()
+}
+
+/// Snapshot of the M-CR510 DLNA `AVTransport` playback state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpnpTransportInfo {
+    pub state: String,
+    pub status: String,
+}
+
+/// Parses `<CurrentTransportState>` and `<CurrentTransportStatus>` from `GetTransportInfo` SOAP XML.
+pub fn parse_transport_info_xml(body: &str) -> UpnpTransportInfo {
+    UpnpTransportInfo {
+        state: extract_xml_tag(body, "CurrentTransportState").unwrap_or_default(),
+        status: extract_xml_tag(body, "CurrentTransportStatus").unwrap_or_default(),
     }
+}
+
+/// Queries UPnP `AVTransport:1#GetTransportInfo` on port `8080` to detect asynchronous stream errors.
+pub fn get_transport_info(host: &str) -> Result<UpnpTransportInfo, String> {
+    let (code, body) = send_soap_action(host, "GetTransportInfo", "<InstanceID>0</InstanceID>")?;
+    if code != 200 {
+        return Err(extract_soap_error("GetTransportInfo", code, &body));
+    }
+    Ok(parse_transport_info_xml(&body))
 }
 
 /// Pushes an `http://` web radio stream to the M-CR510 via UPnP `AVTransport` (`Stop` -> `SetAVTransportURI` -> `Play`).
@@ -421,8 +457,8 @@ pub fn push_radio_stream<F: FnMut(HttpLogKind, String)>(
     codec: &str,
     mut on_log: F,
 ) -> Result<String, String> {
-    let validated = resolve_http_stream_url(stream_url)?;
-    let final_url = choose_playback_url(stream_url, &validated);
+    let hops = resolve_http_stream_chain(stream_url)?;
+    let final_url = choose_best_hop_url(&hops);
     let clean_title = if title.trim().is_empty() {
         "Web Radio"
     } else {
@@ -582,16 +618,48 @@ mod tests {
     }
 
     #[test]
-    fn prefers_clean_original_url_over_tokenized_redirect() {
-        let orig = "http://dispatcher.rndfnk.com/br/br24/live/mp3/mid";
-        let tokenized = "http://f131.rndfnk.com/ard/br/br24/live/mp3/128/stream.mp3?cid=1&sid=2&token=3";
-        assert_eq!(choose_playback_url(orig, tokenized), orig);
+    fn picks_clean_hop_from_multi_hop_redirect_chain() {
+        // Radio Eins 3-hop chain: expired d121 (&) -> clean dispatcher -> fresh f121 (&)
+        let radio_eins_hops = vec![
+            "http://d121.rndfnk.com/ard/rbb/radioeins/live/mp3/128/stream.mp3?cid=1&sid=old&token=old".to_string(),
+            "http://dispatcher.rndfnk.com/rbb/radioeins/live/mp3/mid?cid=1".to_string(),
+            "http://f121.rndfnk.com/ard/rbb/radioeins/live/mp3/128/stream.mp3?cid=1&sid=new&token=new".to_string(),
+        ];
+        assert_eq!(choose_best_hop_url(&radio_eins_hops), radio_eins_hops[1]);
 
-        let clean_redirect = "http://icecast.radiofrance.fr/franceinter-midfi.mp3";
-        assert_eq!(
-            choose_playback_url("http://direct.franceinter.fr/live/franceinter-midfi.mp3", clean_redirect),
-            clean_redirect
-        );
+        // B5 aktuell 2-hop chain: clean dispatcher -> tokenized f131 (&)
+        let b5_hops = vec![
+            "http://dispatcher.rndfnk.com/br/br24/live/mp3/mid".to_string(),
+            "http://f131.rndfnk.com/ard/br/br24/live/mp3/128/stream.mp3?cid=1&sid=new&token=new".to_string(),
+        ];
+        assert_eq!(choose_best_hop_url(&b5_hops), b5_hops[0]);
+
+        // Clean 2-hop chain prefers final target
+        let clean_hops = vec![
+            "http://direct.franceinter.fr/live/franceinter-midfi.mp3".to_string(),
+            "http://icecast.radiofrance.fr/franceinter-midfi.mp3".to_string(),
+        ];
+        assert_eq!(choose_best_hop_url(&clean_hops), clean_hops[1]);
+
+        // All-tokenized chain prefers newest final hop
+        let all_tok = vec![
+            "http://old.example.com/s?a=1&token=old".to_string(),
+            "http://new.example.com/s?a=1&token=new".to_string(),
+        ];
+        assert_eq!(choose_best_hop_url(&all_tok), all_tok[1]);
+    }
+
+    #[test]
+    fn parses_upnp_transport_info() {
+        let playing_xml = r#"<u:GetTransportInfoResponse><CurrentTransportState>PLAYING</CurrentTransportState><CurrentTransportStatus>OK</CurrentTransportStatus></u:GetTransportInfoResponse>"#;
+        let p = parse_transport_info_xml(playing_xml);
+        assert_eq!(p.state, "PLAYING");
+        assert_eq!(p.status, "OK");
+
+        let err_xml = r#"<u:GetTransportInfoResponse><CurrentTransportState>STOPPED</CurrentTransportState><CurrentTransportStatus>ERROR_OCCURRED</CurrentTransportStatus></u:GetTransportInfoResponse>"#;
+        let e = parse_transport_info_xml(err_xml);
+        assert_eq!(e.state, "STOPPED");
+        assert_eq!(e.status, "ERROR_OCCURRED");
     }
 
     #[test]

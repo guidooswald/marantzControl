@@ -467,6 +467,8 @@ fn worker_loop(
     let mut last_tx_at = Instant::now() - MIN_TELNET_TX_SPACING;
     let mut pending_osd_refreshes: Vec<Instant> = Vec::new();
     let mut last_osd_poll = Instant::now() - MIN_AUTO_OSD_GAP;
+    let mut pending_upnp_check: Option<(Instant, String)> = None;
+    let mut upnp_error_station: Option<String> = None;
     let mut read_tmp = [0u8; 2048];
 
     loop {
@@ -480,6 +482,8 @@ fn worker_loop(
                     connected_host = None;
                     http_osd.reset();
                     pending_osd_refreshes.clear();
+                    pending_upnp_check = None;
+                    upnp_error_station = None;
                     tx_queue.clear();
 
                     emit_log(&event_tx, &egui_ctx, LogDirection::Sys, format!("Connecting to {host}:{port}..."));
@@ -517,6 +521,8 @@ fn worker_loop(
                 ClientAction::Disconnect => {
                     tx_queue.clear();
                     pending_osd_refreshes.clear();
+                    pending_upnp_check = None;
+                    upnp_error_station = None;
                     conn = None;
                     connected_host = None;
                     http_osd.reset();
@@ -531,6 +537,8 @@ fn worker_loop(
                     connected_host = None;
                     http_osd.reset();
                     pending_osd_refreshes.clear();
+                    pending_upnp_check = None;
+                    upnp_error_station = None;
                     tx_queue.clear();
                     let sim = DemoSim::new();
                     DemoSim::init_state(&mut state);
@@ -550,6 +558,13 @@ fn worker_loop(
                             "Rejected multi-line Telnet command.",
                         );
                     } else if !clean.is_empty() {
+                        if clean.starts_with("SI")
+                            || clean.starts_with("FV")
+                            || clean == "PWSTANDBY"
+                        {
+                            pending_upnp_check = None;
+                            upnp_error_station = None;
+                        }
                         tx_queue.push_back(clean.to_string());
                     }
                 }
@@ -592,6 +607,7 @@ fn worker_loop(
                             true,
                             true,
                             true,
+                            upnp_error_station.as_deref(),
                         );
                         last_osd_poll = Instant::now();
                     }
@@ -615,11 +631,14 @@ fn worker_loop(
                             false,
                             false,
                             false,
+                            upnp_error_station.as_deref(),
                         );
                         last_osd_poll = Instant::now();
                     }
                 }
                 ClientAction::RecallFavorite(slot) => {
+                    pending_upnp_check = None;
+                    upnp_error_station = None;
                     let clamped = slot.clamp(1, 50);
                     if demo.is_some() {
                         tx_queue.push_back(format_favorite_recall(clamped));
@@ -754,11 +773,14 @@ fn worker_loop(
                         );
                         match res {
                             Ok(_final_url) => {
+                                upnp_error_station = None;
                                 if !tx_queue.iter().any(|q| q == "SI?") {
                                     tx_queue.push_back("SI?".to_string());
                                 }
                                 let now = Instant::now();
                                 last_osd_poll = now;
+                                pending_upnp_check =
+                                    Some((now + Duration::from_millis(2800), name.clone()));
                                 schedule_osd_refresh(
                                     &mut pending_osd_refreshes,
                                     now + Duration::from_millis(1500),
@@ -794,6 +816,8 @@ fn worker_loop(
                     }
                 }
                 ClientAction::StopWebRadio => {
+                    pending_upnp_check = None;
+                    upnp_error_station = None;
                     if demo.is_some() {
                         state.nse_lines[0].text = "Web Radio Stopped".to_string();
                         emit_log(
@@ -906,14 +930,57 @@ fn worker_loop(
                         false,
                         allow_fallback,
                         due_osd,
+                        upnp_error_station.as_deref(),
                     );
                 } else if !tx_queue.iter().any(|q| q == "NSE") {
                     tx_queue.push_back("NSE".to_string());
                 }
                 last_osd_poll = now;
             }
+
+            if let Some((check_at, station_name)) = pending_upnp_check.clone()
+                && now >= check_at
+            {
+                pending_upnp_check = None;
+                if let Some(host) = connected_host.as_deref()
+                    && let Ok(info) = crate::upnp::get_transport_info(host)
+                    && (info.status == "ERROR_OCCURRED"
+                        || matches!(info.state.as_str(), "STOPPED" | "NO_MEDIA_PRESENT"))
+                {
+                    upnp_error_station = Some(station_name.clone());
+                    emit_log(
+                        &event_tx,
+                        &egui_ctx,
+                        LogDirection::Sys,
+                        format!(
+                            "M-CR510 playback error for {station_name} (state: {}, status: {})",
+                            info.state, info.status
+                        ),
+                    );
+                    let mut err_lines: [crate::protocol::NseLine; 9] =
+                        std::array::from_fn(|_| crate::protocol::NseLine::default());
+                    err_lines[0].text = "Web Radio".to_string();
+                    err_lines[1] = crate::protocol::NseLine {
+                        text: "Server Error".to_string(),
+                        is_cursor: true,
+                        ..Default::default()
+                    };
+                    err_lines[2].text = station_name.clone();
+                    state.apply_osd_lines(err_lines);
+                    let _ = event_tx.send(TelnetEvent::StateUpdated(Box::new(state.clone())));
+                    let _ = event_tx.send(TelnetEvent::WebRadioStatus {
+                        playing_url: None,
+                        message: format!(
+                            "M-CR510 reported Server Error for {station_name} — try another quality or station."
+                        ),
+                        is_error: true,
+                    });
+                    egui_ctx.request_repaint();
+                }
+            }
         } else {
             pending_osd_refreshes.clear();
+            pending_upnp_check = None;
         }
 
         // 4. Send queued TX command respecting >= 100ms spacing
@@ -1075,6 +1142,7 @@ fn sync_http_osd(
     manual: bool,
     allow_fallback: bool,
     fallback_nse_on_err: bool,
+    upnp_error_station: Option<&str>,
 ) -> bool {
     let res = http_api::fetch_osd_with_log(host, allow_fallback, |kind, msg| {
         emit_log(event_tx, egui_ctx, http_log_to_telnet(kind), msg);
@@ -1085,10 +1153,15 @@ fn sync_http_osd(
             http_osd.initial_done = true;
             http_osd.failures = 0;
             http_osd.hint_logged = false;
-            let lines_changed = state.nse_lines != osd.lines;
+            let empty_after_upnp_err = upnp_error_station.is_some()
+                && osd.lines[0].text.eq_ignore_ascii_case("Media Server")
+                && osd.lines[1].text.contains("empty");
+            let lines_changed = !empty_after_upnp_err && state.nse_lines != osd.lines;
             let rpt_changed = osd.repeat.is_some_and(|r| r != state.repeat);
             let shf_changed = osd.shuffle.is_some_and(|s| s != state.shuffle);
-            state.apply_osd_lines(osd.lines);
+            if !empty_after_upnp_err {
+                state.apply_osd_lines(osd.lines);
+            }
             if let Some(r) = osd.repeat {
                 state.repeat = r;
             }

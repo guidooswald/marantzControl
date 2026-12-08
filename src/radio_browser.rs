@@ -454,7 +454,8 @@ pub fn group_and_rank_stations(
     let mut groups: BTreeMap<(String, String), Acc> = BTreeMap::new();
 
     for item in raw {
-        let name = item.name.split_whitespace().collect::<Vec<_>>().join(" ");
+        let decoded_name = crate::http_api::decode_receiver_text(&item.name);
+        let name = decoded_name.split_whitespace().collect::<Vec<_>>().join(" ");
         if name.is_empty() {
             continue;
         }
