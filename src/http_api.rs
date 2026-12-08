@@ -105,8 +105,13 @@ fn send_http10(host: &str, request: &[u8]) -> Result<(u16, String), String> {
         .copied()
         .ok_or_else(|| "No HTTP IP address resolved".to_string())?;
 
-    let mut stream =
-        TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| format!("HTTP connect: {e}"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| {
+        match e.kind() {
+            ErrorKind::ConnectionRefused => "HTTP connect refused on port 80".to_string(),
+            ErrorKind::TimedOut => "HTTP connect timed out on port 80".to_string(),
+            _ => format!("HTTP connect: {e}"),
+        }
+    })?;
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let _ = stream.set_nodelay(true);
@@ -118,6 +123,7 @@ fn send_http10(host: &str, request: &[u8]) -> Result<(u16, String), String> {
 
     let mut raw = Vec::with_capacity(4096);
     let mut buf = [0u8; 2048];
+    let mut timed_out = false;
     loop {
         match stream.read(&mut buf) {
             Ok(0) => break,
@@ -127,7 +133,10 @@ fn send_http10(host: &str, request: &[u8]) -> Result<(u16, String), String> {
                     break;
                 }
             }
-            Err(ref e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => break,
+            Err(ref e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                timed_out = true;
+                break;
+            }
             Err(e) => {
                 if raw.is_empty() {
                     return Err(format!("HTTP read: {e}"));
@@ -135,6 +144,14 @@ fn send_http10(host: &str, request: &[u8]) -> Result<(u16, String), String> {
                 break;
             }
         }
+    }
+
+    if raw.is_empty() {
+        return Err(if timed_out {
+            "HTTP read timed out — receiver port 80 web server did not respond".to_string()
+        } else {
+            "Empty HTTP response — receiver closed port 80 without data".to_string()
+        });
     }
 
     parse_http_response(&raw)
@@ -150,7 +167,10 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, String), String> {
         (text.as_ref(), "")
     };
 
-    let status_line = head.lines().next().unwrap_or_default();
+    let status_line = head.lines().next().unwrap_or_default().trim();
+    if status_line.is_empty() {
+        return Err("Empty HTTP response from receiver".to_string());
+    }
     let status = status_line
         .split_whitespace()
         .nth(1)
@@ -868,5 +888,11 @@ mod tests {
         let summary = format_osd_log_summary(&long_osd);
         assert_eq!(summary.chars().count(), 140);
         assert!(summary.ends_with('…'));
+    }
+
+    #[test]
+    fn empty_http_response_produces_friendly_error() {
+        let err = parse_http_response(b"").unwrap_err();
+        assert_eq!(err, "Empty HTTP response from receiver");
     }
 }

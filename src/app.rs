@@ -31,6 +31,10 @@ use crate::widgets::{
 };
 use crate::{CONSOLE_DRAWER_HEIGHT, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT};
 
+const GITHUB_REPO_URL: &str = "https://github.com/guidooswald/marantzControl";
+const TROUBLESHOOTING_URL: &str =
+    "https://github.com/guidooswald/marantzControl/blob/main/TROUBLESHOOTING.md";
+
 /// Primary tabs displayed across the top of the Right Workspace panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceTab {
@@ -1732,6 +1736,38 @@ impl MarantzApp {
                                     .monospace()
                                     .color(self.palette.text_muted),
                             );
+                            ui.label(
+                                RichText::new("·")
+                                    .size(10.0)
+                                    .color(self.palette.text_muted),
+                            );
+                            if ui
+                                .link(
+                                    RichText::new("Troubleshooting ↗")
+                                        .size(10.5)
+                                        .color(self.palette.accent_brass),
+                                )
+                                .on_hover_text(TROUBLESHOOTING_URL)
+                                .clicked()
+                            {
+                                crate::win_chrome::open_https_url(TROUBLESHOOTING_URL);
+                            }
+                            ui.label(
+                                RichText::new("·")
+                                    .size(10.0)
+                                    .color(self.palette.text_muted),
+                            );
+                            if ui
+                                .link(
+                                    RichText::new("GitHub ↗")
+                                        .size(10.5)
+                                        .color(self.palette.accent_brass),
+                                )
+                                .on_hover_text(GITHUB_REPO_URL)
+                                .clicked()
+                            {
+                                crate::win_chrome::open_https_url(GITHUB_REPO_URL);
+                            }
                         });
                     });
 
@@ -1886,6 +1922,25 @@ impl MarantzApp {
                                 .monospace()
                                 .color(self.palette.led_red),
                         );
+                        if let Some(hint) = crate::telnet::troubleshooting_hint(err) {
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(format!("Tip: {hint}"))
+                                    .size(10.5)
+                                    .color(self.palette.text_secondary),
+                            );
+                        }
+                        if ui
+                            .link(
+                                RichText::new("Troubleshooting Guide ↗")
+                                    .size(10.5)
+                                    .color(self.palette.accent_brass),
+                            )
+                            .on_hover_text(TROUBLESHOOTING_URL)
+                            .clicked()
+                        {
+                            crate::win_chrome::open_https_url(TROUBLESHOOTING_URL);
+                        }
                     }
                 });
 
@@ -2072,6 +2127,38 @@ impl MarantzApp {
                                     .monospace()
                                     .color(self.palette.text_muted),
                             );
+                            ui.label(
+                                RichText::new("·")
+                                    .size(10.0)
+                                    .color(self.palette.text_muted),
+                            );
+                            if ui
+                                .link(
+                                    RichText::new("Troubleshooting ↗")
+                                        .size(10.5)
+                                        .color(self.palette.accent_brass),
+                                )
+                                .on_hover_text(TROUBLESHOOTING_URL)
+                                .clicked()
+                            {
+                                crate::win_chrome::open_https_url(TROUBLESHOOTING_URL);
+                            }
+                            ui.label(
+                                RichText::new("·")
+                                    .size(10.0)
+                                    .color(self.palette.text_muted),
+                            );
+                            if ui
+                                .link(
+                                    RichText::new("GitHub ↗")
+                                        .size(10.5)
+                                        .color(self.palette.accent_brass),
+                                )
+                                .on_hover_text(GITHUB_REPO_URL)
+                                .clicked()
+                            {
+                                crate::win_chrome::open_https_url(GITHUB_REPO_URL);
+                            }
                         });
                     });
 

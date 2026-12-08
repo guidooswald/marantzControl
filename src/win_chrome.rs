@@ -193,6 +193,61 @@ pub fn apply_window_theme(
 ) {
 }
 
+/// Rejects non-HTTPS URLs, whitespace, and control characters before handing a URL to the OS shell.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn is_safe_https_url(url: &str) -> bool {
+    url.starts_with("https://")
+        && url.len() > "https://".len()
+        && !url
+            .chars()
+            .any(|c| (c as u32) < 0x20 || c as u32 == 0x7F || c.is_ascii_whitespace())
+}
+
+/// Opens a validated `https://` URL in the user's default Windows browser via `ShellExecuteW`.
+#[cfg(target_os = "windows")]
+pub fn open_https_url(url: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    if !is_safe_https_url(url) {
+        return;
+    }
+
+    const SW_SHOWNORMAL: i32 = 1;
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    let op: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+    let file: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
+    // SAFETY: `op` and `file` are null-terminated UTF-16 buffers valid for the duration of the call;
+    // `lp_parameters` and `lp_directory` are null as documented for URL shell launches.
+    unsafe {
+        let _ = ShellExecuteW(
+            0,
+            op.as_ptr(),
+            file.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+/// Non-Windows stub for opening documentation/repository links.
+#[cfg(not(target_os = "windows"))]
+pub fn open_https_url(_url: &str) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,5 +301,21 @@ mod tests {
             saw_upper_right_amber,
             "expected amber 1 o'clock indicator pixels in upper-right quadrant"
         );
+    }
+
+    #[test]
+    fn validates_https_urls_before_shell_open() {
+        assert!(is_safe_https_url(
+            "https://github.com/guidooswald/marantzControl"
+        ));
+        assert!(is_safe_https_url(
+            "https://github.com/guidooswald/marantzControl/blob/main/TROUBLESHOOTING.md"
+        ));
+        assert!(!is_safe_https_url("http://github.com/guidooswald/marantzControl"));
+        assert!(!is_safe_https_url("file:///C:/Windows/System32/calc.exe"));
+        assert!(!is_safe_https_url("cmd.exe"));
+        assert!(!is_safe_https_url("https://"));
+        assert!(!is_safe_https_url("https://example.com/a b"));
+        assert!(!is_safe_https_url("https://example.com/\r\ncalc"));
     }
 }

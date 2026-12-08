@@ -138,6 +138,24 @@ struct WorkerConn {
     rx_buf: Vec<u8>,
 }
 
+/// Tracks HTTP port-80 OSD health, one-time tip logging, and exponential failure backoff.
+#[derive(Default)]
+struct HttpOsdTracker {
+    active: bool,
+    initial_done: bool,
+    failures: u32,
+    hint_logged: bool,
+}
+
+impl HttpOsdTracker {
+    fn reset(&mut self) {
+        self.active = false;
+        self.initial_done = false;
+        self.failures = 0;
+        self.hint_logged = false;
+    }
+}
+
 /// Lightweight stateful M-CR510 protocol emulator used when `--demo` or Setup -> Demo is active.
 struct DemoSim {
     cursor_idx: usize,
@@ -427,9 +445,7 @@ fn worker_loop(
 
     let mut conn: Option<WorkerConn> = None;
     let mut connected_host: Option<String> = None;
-    let mut http_osd_active = false;
-    let mut http_osd_initial_done = false;
-    let mut http_osd_failures: u32 = 0;
+    let mut http_osd = HttpOsdTracker::default();
     let mut window_activity = WindowActivity::Focused;
     let mut osd_poll_secs = initial_osd_poll_secs;
     let mut demo: Option<DemoSim> = None;
@@ -449,9 +465,7 @@ fn worker_loop(
                     let _ = event_tx.send(TelnetEvent::DemoMode(false));
                     conn = None;
                     connected_host = None;
-                    http_osd_active = false;
-                    http_osd_initial_done = false;
-                    http_osd_failures = 0;
+                    http_osd.reset();
                     pending_osd_refreshes.clear();
                     tx_queue.clear();
 
@@ -476,13 +490,12 @@ fn worker_loop(
                         Err(e) => {
                             let _ = event_tx.send(TelnetEvent::Disconnected(Some(e.clone())));
                             emit_log(&event_tx, &egui_ctx, LogDirection::Sys, format!("Connection failed: {e}"));
-                            let low = e.to_ascii_lowercase();
-                            if low.contains("10061") || low.contains("refused") {
+                            if let Some(hint) = troubleshooting_hint(&e) {
                                 emit_log(
                                     &event_tx,
                                     &egui_ctx,
                                     LogDirection::Sys,
-                                    "Hint: M-CR510 allows only 1 Telnet connection at a time; if wedged, AC power-cycle the unit briefly.",
+                                    format!("Tip: {hint}"),
                                 );
                             }
                         }
@@ -493,9 +506,7 @@ fn worker_loop(
                     pending_osd_refreshes.clear();
                     conn = None;
                     connected_host = None;
-                    http_osd_active = false;
-                    http_osd_initial_done = false;
-                    http_osd_failures = 0;
+                    http_osd.reset();
                     if demo.take().is_some() {
                         let _ = event_tx.send(TelnetEvent::DemoMode(false));
                     }
@@ -505,9 +516,7 @@ fn worker_loop(
                 ClientAction::StartDemo => {
                     conn = None;
                     connected_host = None;
-                    http_osd_active = false;
-                    http_osd_initial_done = false;
-                    http_osd_failures = 0;
+                    http_osd.reset();
                     pending_osd_refreshes.clear();
                     tx_queue.clear();
                     let sim = DemoSim::new();
@@ -560,22 +569,17 @@ fn worker_loop(
                             tx_queue.push_back("NSE".to_string());
                         }
                     } else if let Some(host) = connected_host.as_deref() {
-                        let ok = sync_http_osd(
+                        sync_http_osd(
                             host,
                             &mut state,
-                            &mut http_osd_active,
+                            &mut http_osd,
                             &mut tx_queue,
                             &event_tx,
                             &egui_ctx,
                             true,
                             true,
+                            true,
                         );
-                        if ok {
-                            http_osd_failures = 0;
-                            http_osd_initial_done = true;
-                        } else {
-                            http_osd_failures = http_osd_failures.saturating_add(1);
-                        }
                         last_osd_poll = Instant::now();
                     }
                 }
@@ -588,22 +592,17 @@ fn worker_loop(
                         && last_osd_poll.elapsed() >= OSD_STALE_REFRESH_AGE
                         && let Some(host) = connected_host.as_deref()
                     {
-                        let ok = sync_http_osd(
+                        sync_http_osd(
                             host,
                             &mut state,
-                            &mut http_osd_active,
+                            &mut http_osd,
                             &mut tx_queue,
                             &event_tx,
                             &egui_ctx,
                             false,
                             false,
+                            false,
                         );
-                        if ok {
-                            http_osd_failures = 0;
-                            http_osd_initial_done = true;
-                        } else {
-                            http_osd_failures = http_osd_failures.saturating_add(1);
-                        }
                         last_osd_poll = Instant::now();
                     }
                 }
@@ -621,7 +620,8 @@ fn worker_loop(
                         match http_api::recall_favorite(host, clamped) {
                             Ok(info) => {
                                 emit_log(&event_tx, &egui_ctx, LogDirection::Rx, info);
-                                http_osd_failures = 0;
+                                http_osd.failures = 0;
+                                http_osd.hint_logged = false;
                                 if state.input.is_none() {
                                     state.input = Some(InputSource::InternetRadio);
                                     let _ = event_tx.send(TelnetEvent::StateUpdated(Box::new(state.clone())));
@@ -715,7 +715,7 @@ fn worker_loop(
             }
 
             let periodic_interval =
-                effective_osd_poll_interval(osd_poll_secs, window_activity, http_osd_failures);
+                effective_osd_poll_interval(osd_poll_secs, window_activity, http_osd.failures);
             let periodic_due = periodic_interval.is_some_and(|interval| {
                 state.power == PowerState::On
                     && input_supports_http_osd(state.input.as_ref())
@@ -726,23 +726,18 @@ fn worker_loop(
 
             if (due_osd || periodic_due) && input_supports_http_osd(state.input.as_ref()) {
                 if let Some(host) = connected_host.as_deref() {
-                    let allow_fallback = !http_osd_initial_done;
-                    let ok = sync_http_osd(
+                    let allow_fallback = !http_osd.initial_done;
+                    sync_http_osd(
                         host,
                         &mut state,
-                        &mut http_osd_active,
+                        &mut http_osd,
                         &mut tx_queue,
                         &event_tx,
                         &egui_ctx,
                         false,
                         allow_fallback,
+                        due_osd,
                     );
-                    if ok {
-                        http_osd_failures = 0;
-                        http_osd_initial_done = true;
-                    } else {
-                        http_osd_failures = http_osd_failures.saturating_add(1);
-                    }
                 } else if !tx_queue.iter().any(|q| q == "NSE") {
                     tx_queue.push_back("NSE".to_string());
                 }
@@ -773,9 +768,7 @@ fn worker_loop(
                     emit_log(&event_tx, &egui_ctx, LogDirection::Sys, format!("Write error: {e}"));
                     conn = None;
                     connected_host = None;
-                    http_osd_active = false;
-                    http_osd_initial_done = false;
-                    http_osd_failures = 0;
+                    http_osd.reset();
                     let _ = event_tx.send(TelnetEvent::Disconnected(Some(e.to_string())));
                 }
             }
@@ -786,9 +779,15 @@ fn worker_loop(
             match c.stream.read(&mut read_tmp) {
                 Ok(0) => {
                     emit_log(&event_tx, &egui_ctx, LogDirection::Sys, "Receiver closed Telnet connection.");
+                    emit_log(
+                        &event_tx,
+                        &egui_ctx,
+                        LogDirection::Sys,
+                        "Tip: Only 1 Telnet session is supported; another app may have connected or the receiver entered low-power standby.",
+                    );
                     conn = None;
                     connected_host = None;
-                    http_osd_active = false;
+                    http_osd.reset();
                     let _ = event_tx.send(TelnetEvent::Disconnected(Some("Remote closed connection".to_string())));
                 }
                 Ok(n) => {
@@ -802,7 +801,7 @@ fn worker_loop(
                         );
                         conn = None;
                         connected_host = None;
-                        http_osd_active = false;
+                        http_osd.reset();
                         let _ = event_tx.send(TelnetEvent::Disconnected(Some(
                             "Telnet RX buffer limit exceeded".to_string(),
                         )));
@@ -813,7 +812,7 @@ fn worker_loop(
                             let trimmed_len = frame.len().saturating_sub(1);
                             let payload = &frame[..trimmed_len];
                             if !payload.is_empty() {
-                                if !(http_osd_active && is_blank_nse_or_nsa_frame(payload)) {
+                                if !(http_osd.active && is_blank_nse_or_nsa_frame(payload)) {
                                     state.apply_raw_frame(payload);
                                     state_changed = true;
                                 }
@@ -834,7 +833,7 @@ fn worker_loop(
                     emit_log(&event_tx, &egui_ctx, LogDirection::Sys, format!("Read error: {e}"));
                     conn = None;
                     connected_host = None;
-                    http_osd_active = false;
+                    http_osd.reset();
                     let _ = event_tx.send(TelnetEvent::Disconnected(Some(e.to_string())));
                 }
             }
@@ -844,20 +843,60 @@ fn worker_loop(
     }
 }
 
+/// Concise troubleshooting advice shown in Setup and Console when a network or HTTP error occurs.
+pub fn troubleshooting_hint(err: &str) -> Option<&'static str> {
+    let low = err.to_ascii_lowercase();
+    if low.contains("10061") || low.contains("refused") {
+        Some(
+            "M-CR510 allows only 1 Telnet client at a time. Close other controller apps; if port 23 is stuck, set Setup -> Network -> Network Control -> Off on the receiver, enter Standby for 15s, then power On (or AC power-cycle).",
+        )
+    } else if low.contains("port 80")
+        || low.contains("http read timed out")
+        || low.contains("empty http response")
+        || low.contains("invalid http response")
+    {
+        Some(
+            "Receiver HTTP port 80 is unresponsive (OLED updates paused). Reboot its web server without unplugging: on the M-CR510 set Setup -> Network -> Network Control -> Off, enter Standby for 15s, then turn On (or AC power-cycle). You can also set Setup -> OSD POLL to OFF.",
+        )
+    } else if low.contains("10060") || low.contains("timed out") || low.contains("timeout") {
+        Some(
+            "Check the receiver IP (use Setup -> Scan LAN), verify PC and M-CR510 are on the same LAN, and ensure Setup -> Network -> Network Control is set to Always On for standby wake.",
+        )
+    } else if low.contains("dns")
+        || low.contains("resolve")
+        || low.contains("11001")
+        || low.contains("10051")
+        || low.contains("unreachable")
+        || low.contains("address")
+    {
+        Some(
+            "Could not reach the receiver host. Verify the IP address in Setup or use Scan LAN to rediscover your M-CR510.",
+        )
+    } else if low.contains("remote closed") || low.contains("closed") {
+        Some(
+            "Only 1 Telnet session is supported at a time; another controller app may have connected or the receiver entered low-power standby.",
+        )
+    } else {
+        None
+    }
+}
+
 /// Polls the M-CR510's HTTP/1.0 XML endpoints to refresh OSD text and Repeat/Shuffle modes.
 ///
-/// Once HTTP OSD succeeds (`http_osd_active = true`), blank Telnet `NSE` frames are ignored so
-/// empty Telnet echoes cannot overwrite active radio metadata. Falls back to Telnet `NSE` only on manual refreshes.
+/// Once HTTP OSD succeeds (`http_osd.active = true`), blank Telnet `NSE` frames are ignored so
+/// empty Telnet echoes cannot overwrite active radio metadata. Falls back to Telnet `NSE` on manual
+/// refreshes or command follow-ups after repeated HTTP failures.
 #[allow(clippy::too_many_arguments)]
 fn sync_http_osd(
     host: &str,
     state: &mut ReceiverState,
-    http_osd_active: &mut bool,
+    http_osd: &mut HttpOsdTracker,
     tx_queue: &mut VecDeque<String>,
     event_tx: &Sender<TelnetEvent>,
     egui_ctx: &eframe::egui::Context,
     manual: bool,
     allow_fallback: bool,
+    fallback_nse_on_err: bool,
 ) -> bool {
     let res = http_api::fetch_osd_with_log(host, allow_fallback, |kind, msg| {
         let dir = match kind {
@@ -869,7 +908,10 @@ fn sync_http_osd(
     });
     match res {
         Ok(osd) => {
-            *http_osd_active = true;
+            http_osd.active = true;
+            http_osd.initial_done = true;
+            http_osd.failures = 0;
+            http_osd.hint_logged = false;
             let lines_changed = state.nse_lines != osd.lines;
             let rpt_changed = osd.repeat.is_some_and(|r| r != state.repeat);
             let shf_changed = osd.shuffle.is_some_and(|s| s != state.shuffle);
@@ -887,16 +929,33 @@ fn sync_http_osd(
             true
         }
         Err(_) => {
-            if manual {
-                emit_log(
-                    event_tx,
-                    egui_ctx,
-                    LogDirection::Sys,
-                    "Falling back to Telnet NSE",
-                );
-                if !tx_queue.iter().any(|q| q == "NSE") {
-                    tx_queue.push_back("NSE".to_string());
+            http_osd.failures = http_osd.failures.saturating_add(1);
+            if http_osd.failures >= 2 {
+                http_osd.active = false;
+            }
+            if !http_osd.hint_logged || manual {
+                if let Some(hint) = troubleshooting_hint("port 80") {
+                    emit_log(
+                        event_tx,
+                        egui_ctx,
+                        LogDirection::Sys,
+                        format!("Tip: {hint}"),
+                    );
                 }
+                http_osd.hint_logged = true;
+            }
+            if (manual || (fallback_nse_on_err && http_osd.failures >= 2))
+                && !tx_queue.iter().any(|q| q == "NSE")
+            {
+                if manual {
+                    emit_log(
+                        event_tx,
+                        egui_ctx,
+                        LogDirection::Sys,
+                        "Falling back to Telnet NSE",
+                    );
+                }
+                tx_queue.push_back("NSE".to_string());
             }
             false
         }
@@ -1237,5 +1296,27 @@ mod tests {
         assert!(!input_supports_http_osd(Some(&InputSource::OpticalIn)));
         assert!(!input_supports_http_osd(Some(&InputSource::AnalogIn)));
         assert!(input_supports_http_osd(Some(&InputSource::InternetRadio)));
+    }
+
+    #[test]
+    fn troubleshooting_hints_cover_common_failures() {
+        let h_10061 = troubleshooting_hint("No connection could be made (os error 10061)").unwrap();
+        assert!(h_10061.contains("Network Control"));
+        assert!(h_10061.contains("1 Telnet client"));
+
+        let h_http = troubleshooting_hint("HTTP read timed out — receiver port 80 web server did not respond").unwrap();
+        assert!(h_http.contains("port 80"));
+        assert!(h_http.contains("OSD POLL"));
+
+        let h_10060 = troubleshooting_hint("A connection attempt failed (os error 10060)").unwrap();
+        assert!(h_10060.contains("Scan LAN"));
+
+        let h_dns = troubleshooting_hint("DNS/address error: failed to lookup address information").unwrap();
+        assert!(h_dns.contains("IP address"));
+
+        let h_closed = troubleshooting_hint("Remote closed connection").unwrap();
+        assert!(h_closed.contains("1 Telnet session"));
+
+        assert_eq!(troubleshooting_hint("some unrelated unexpected error"), None);
     }
 }
