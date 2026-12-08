@@ -1698,9 +1698,9 @@ impl MarantzApp {
                     ui.horizontal(|ui| {
                         let enter_hit = ui
                             .add_sized(
-                                [280.0, 26.0],
+                                [205.0, 26.0],
                                 egui::TextEdit::singleline(&mut self.raw_cmd_input)
-                                    .hint_text("Raw command (e.g. PW?, SIIRADIO, MV25)")
+                                    .hint_text("Raw cmd (e.g. PW?, MV25)")
                                     .font(FontId::monospace(11.5)),
                             )
                             .lost_focus()
@@ -1710,7 +1710,7 @@ impl MarantzApp {
                             ui,
                             &self.palette,
                             "Send",
-                            66.0,
+                            58.0,
                             26.0,
                             false,
                             self.connected,
@@ -1724,18 +1724,19 @@ impl MarantzApp {
                             self.raw_cmd_input.clear();
                         }
 
-                        if hw_button(ui, &self.palette, "Clear", 66.0, 26.0, false, true).clicked()
+                        if hw_button(ui, &self.palette, "Clear", 58.0, 26.0, false, true).clicked()
                         {
                             self.logs.clear();
                         }
                         ui.checkbox(&mut self.log_auto_scroll, "Auto-scroll");
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
-                                RichText::new(format!("v{}", env!("APP_VERSION_FULL")))
+                                RichText::new(format!("v{}", env!("APP_VERSION_SHORT")))
                                     .size(10.0)
                                     .monospace()
                                     .color(self.palette.text_muted),
-                            );
+                            )
+                            .on_hover_text(format!("v{}", env!("APP_VERSION_FULL")));
                             ui.label(
                                 RichText::new("·")
                                     .size(10.0)
@@ -2122,11 +2123,12 @@ impl MarantzApp {
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
-                                RichText::new(format!("v{}", env!("APP_VERSION_FULL")))
+                                RichText::new(format!("v{}", env!("APP_VERSION_SHORT")))
                                     .size(10.0)
                                     .monospace()
                                     .color(self.palette.text_muted),
-                            );
+                            )
+                            .on_hover_text(format!("v{}", env!("APP_VERSION_FULL")));
                             ui.label(
                                 RichText::new("·")
                                     .size(10.0)
