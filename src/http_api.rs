@@ -18,6 +18,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(700);
 const READ_TIMEOUT: Duration = Duration::from_millis(1200);
 const WRITE_TIMEOUT: Duration = Duration::from_millis(1200);
 
+/// Direction tag passed to the optional HTTP request/response log callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpLogKind {
+    Tx,
+    Rx,
+    Sys,
+}
+
 /// Parsed 9-line OSD table plus playback transport flags extracted from receiver XML endpoints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpOsdResult {
@@ -152,6 +160,34 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, String), String> {
     Ok((status, body.to_string()))
 }
 
+/// Formats a concise one-line Console summary of an [`HttpOsdResult`] capped at 140 characters.
+pub fn format_osd_log_summary(osd: &HttpOsdResult) -> String {
+    let joined: String = osd
+        .lines
+        .iter()
+        .map(|l| l.text.trim())
+        .filter(|t| !t.is_empty())
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let body = if joined.is_empty() {
+        "(empty)".to_string()
+    } else {
+        joined
+    };
+    let full = match osd.play_status.as_deref() {
+        Some(ps) => format!("[{ps}] {body}"),
+        None => body,
+    };
+    if full.chars().count() > 140 {
+        let mut s: String = full.chars().take(139).collect();
+        s.push('…');
+        s
+    } else {
+        full
+    }
+}
+
 /// Fetches the receiver's live OSD state via `formNetAudio_StatusXml.xml`, optionally falling back to `AppCommand.xml`.
 #[allow(dead_code)]
 pub fn fetch_osd(host: &str) -> Result<HttpOsdResult, String> {
@@ -163,17 +199,38 @@ pub fn fetch_osd(host: &str) -> Result<HttpOsdResult, String> {
 /// Only opens a second port-80 TCP connection (`AppCommand.xml`) when `allow_app_command_fallback` is `true`
 /// and the primary endpoint succeeded with an empty body or `404`. Connect/read errors return immediately so a
 /// struggling GoAhead-Webs daemon is never double-hit.
+#[allow(dead_code)]
 pub fn fetch_osd_with_fallback(
     host: &str,
     allow_app_command_fallback: bool,
 ) -> Result<HttpOsdResult, String> {
+    fetch_osd_with_log(host, allow_app_command_fallback, |_, _| {})
+}
+
+/// Fetches live OSD state while emitting concise request/response/error log lines via `on_log`.
+pub fn fetch_osd_with_log<F: FnMut(HttpLogKind, String)>(
+    host: &str,
+    allow_app_command_fallback: bool,
+    mut on_log: F,
+) -> Result<HttpOsdResult, String> {
+    on_log(
+        HttpLogKind::Tx,
+        "HTTP GET /goform/formNetAudio_StatusXml.xml".to_string(),
+    );
     match http10_get(host, "/goform/formNetAudio_StatusXml.xml") {
         Ok((200, body)) => {
             let mut parsed = parse_net_audio_status_xml(&body);
+            on_log(
+                HttpLogKind::Rx,
+                format!(
+                    "HTTP 200 /goform/formNetAudio_StatusXml.xml — {}",
+                    format_osd_log_summary(&parsed)
+                ),
+            );
             if parsed.lines.iter().any(|l| !l.text.is_empty()) || !allow_app_command_fallback {
                 return Ok(parsed);
             }
-            if let Ok(app_osd) = fetch_app_command_net_audio(host) {
+            if let Ok(app_osd) = fetch_app_command_net_audio_with_log(host, &mut on_log) {
                 if app_osd.lines.iter().any(|l| !l.text.is_empty()) {
                     return Ok(app_osd);
                 }
@@ -184,26 +241,62 @@ pub fn fetch_osd_with_fallback(
             Ok(parsed)
         }
         Ok((code, _)) => {
+            on_log(
+                HttpLogKind::Rx,
+                format!("HTTP {code} /goform/formNetAudio_StatusXml.xml"),
+            );
             if allow_app_command_fallback || code == 404 {
-                fetch_app_command_net_audio(host).map_err(|app_err| {
+                fetch_app_command_net_audio_with_log(host, &mut on_log).map_err(|app_err| {
                     format!("HTTP {code} from formNetAudio_StatusXml.xml; {app_err}")
                 })
             } else {
                 Err(format!("HTTP {code} from formNetAudio_StatusXml.xml"))
             }
         }
-        Err(e) => Err(e),
+        Err(e) => {
+            on_log(
+                HttpLogKind::Sys,
+                format!("HTTP GET /goform/formNetAudio_StatusXml.xml failed: {e}"),
+            );
+            Err(e)
+        }
     }
 }
 
-fn fetch_app_command_net_audio(host: &str) -> Result<HttpOsdResult, String> {
+fn fetch_app_command_net_audio_with_log<F: FnMut(HttpLogKind, String)>(
+    host: &str,
+    on_log: &mut F,
+) -> Result<HttpOsdResult, String> {
     // GoAhead-Webs requires CRLF line endings in AppCommand.xml bodies
     let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<tx>\r\n <cmd id=\"1\">GetNetAudioStatus</cmd>\r\n</tx>";
-    let (code, body) = http10_post_xml(host, "/goform/AppCommand.xml", xml)?;
-    if code != 200 {
-        return Err(format!("HTTP {code} from AppCommand.xml"));
+    on_log(
+        HttpLogKind::Tx,
+        "HTTP POST /goform/AppCommand.xml (GetNetAudioStatus)".to_string(),
+    );
+    match http10_post_xml(host, "/goform/AppCommand.xml", xml) {
+        Ok((200, body)) => {
+            let parsed = parse_app_command_net_audio_xml(&body);
+            on_log(
+                HttpLogKind::Rx,
+                format!(
+                    "HTTP 200 /goform/AppCommand.xml — {}",
+                    format_osd_log_summary(&parsed)
+                ),
+            );
+            Ok(parsed)
+        }
+        Ok((code, _)) => {
+            on_log(HttpLogKind::Rx, format!("HTTP {code} /goform/AppCommand.xml"));
+            Err(format!("HTTP {code} from AppCommand.xml"))
+        }
+        Err(e) => {
+            on_log(
+                HttpLogKind::Sys,
+                format!("HTTP POST /goform/AppCommand.xml failed: {e}"),
+            );
+            Err(e)
+        }
     }
-    Ok(parse_app_command_net_audio_xml(&body))
 }
 
 /// Recalls Favorite preset slot `1..=50` over HTTP (`formiPhoneAppFavorite_Call.xml`), which wakes Internet Radio reliably.
@@ -752,5 +845,28 @@ mod tests {
         assert!(http10_get("192.0.2.1\r\nX-Injected: 1", "/test").is_err());
         assert!(http10_get("192.0.2.1", "/test\r\nEvil: 1").is_err());
         assert!(http10_get("192.0.2.1", "no-leading-slash").is_err());
+    }
+
+    #[test]
+    fn formats_osd_log_summary_cleanly() {
+        let empty = HttpOsdResult::default();
+        assert_eq!(format_osd_log_summary(&empty), "(empty)");
+
+        let mut osd = HttpOsdResult::default();
+        osd.lines[0].text = "Now Playing".to_string();
+        osd.lines[1].text = "Radio Paradise".to_string();
+        osd.lines[2].text = "Bill Evans".to_string();
+        osd.lines[3].text = "Ignored Fourth Line".to_string();
+        osd.play_status = Some("Play".to_string());
+        assert_eq!(
+            format_osd_log_summary(&osd),
+            "[Play] Now Playing | Radio Paradise | Bill Evans"
+        );
+
+        let mut long_osd = HttpOsdResult::default();
+        long_osd.lines[0].text = "ÄÖÜé".repeat(45);
+        let summary = format_osd_log_summary(&long_osd);
+        assert_eq!(summary.chars().count(), 140);
+        assert!(summary.ends_with('…'));
     }
 }

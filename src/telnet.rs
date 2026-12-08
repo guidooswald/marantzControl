@@ -13,7 +13,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::http_api;
+use crate::http_api::{self, HttpLogKind};
 use crate::protocol::{
     InputCodeMap, InputSource, PowerState, ReceiverState, format_favorite_recall,
     format_volume_command, initial_query_commands,
@@ -859,7 +859,15 @@ fn sync_http_osd(
     manual: bool,
     allow_fallback: bool,
 ) -> bool {
-    match http_api::fetch_osd_with_fallback(host, allow_fallback) {
+    let res = http_api::fetch_osd_with_log(host, allow_fallback, |kind, msg| {
+        let dir = match kind {
+            HttpLogKind::Tx => LogDirection::Tx,
+            HttpLogKind::Rx => LogDirection::Rx,
+            HttpLogKind::Sys => LogDirection::Sys,
+        };
+        emit_log(event_tx, egui_ctx, dir, msg);
+    });
+    match res {
         Ok(osd) => {
             *http_osd_active = true;
             let lines_changed = state.nse_lines != osd.lines;
@@ -876,29 +884,15 @@ fn sync_http_osd(
                 let _ = event_tx.send(TelnetEvent::StateUpdated(Box::new(state.clone())));
                 egui_ctx.request_repaint();
             }
-            if manual {
-                let summary = state
-                    .nse_lines
-                    .iter()
-                    .find(|l| !l.text.is_empty())
-                    .map(|l| l.text.as_str())
-                    .unwrap_or("(empty)");
-                emit_log(
-                    event_tx,
-                    egui_ctx,
-                    LogDirection::Rx,
-                    format!("HTTP OSD synced: {summary}"),
-                );
-            }
             true
         }
-        Err(e) => {
+        Err(_) => {
             if manual {
                 emit_log(
                     event_tx,
                     egui_ctx,
                     LogDirection::Sys,
-                    format!("HTTP OSD sync failed ({e}); falling back to Telnet NSE"),
+                    "Falling back to Telnet NSE",
                 );
                 if !tx_queue.iter().any(|q| q == "NSE") {
                     tx_queue.push_back("NSE".to_string());
