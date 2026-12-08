@@ -13,7 +13,7 @@ This guide covers common issues with **marantzControl** and the **Marantz M-CR51
 | `Connection failed: ... (os error 10060)` (timed out) or `Scan LAN` finds nothing | Wrong IP, `Network Control` is Off in Standby, firewall/VLAN blocking, or DHCP IP changed | [Timed Out / Scan LAN Finds Nothing](#3-connection-timed-out-os-error-10060--scan-lan-finds-nothing) |
 | Favorite slot plays a different station than its name says | M-CR510 internal NVRAM label/URL table drift | [Favorites Play a Different Station](#4-favorites-presets-play-a-different-station-than-listed) |
 | An input source button switches to the wrong input or does nothing | Regional/firmware `SI` alias difference | [Input Source Button Mismatch](#5-input-source-button-doesnt-match-your-firmware) |
-| Web Radio shows `File Format Error`, missing station/quality, won't start, or won't save to `FV01`–`FV50` | M-CR510 DLNA rejects `HTTPS`, HLS, and raw ADTS `AAC`; Port `8080` firewall; UPnP vs. hardware `FV` memory | [Web Radio Browser Issues](#6-web-radio-browser-file-format-error-missing-stations--bookmarks) |
+| Web Radio shows `File Format Error`, `Relay Blocked`, won't start, or won't save to `FV01`–`FV50` | M-CR510 DLNA rejects HLS and raw ADTS `AAC`; firewall blocking Port `8080` or local HTTPS relay; UPnP vs. hardware `FV` memory | [Web Radio Browser Issues](#6-web-radio-browser-file-format-error-https-stations-relay-blocked--bookmarks) |
 
 ---
 
@@ -97,24 +97,25 @@ Regional firmware variants of the M-CR510 occasionally report or expect slightly
 
 ---
 
-## 6. Web Radio Browser: File Format Error, Missing Stations & Bookmarks
+## 6. Web Radio Browser: File Format Error, HTTPS Stations, Relay Blocked & Bookmarks
 
-### `File Format Error` on the receiver or missing stations / qualities
+### `File Format Error` or unsupported stream formats
 The 2013 Marantz M-CR510 DLNA MediaRenderer (`Port 8080`) has strict hardware/firmware limits compared to a modern PC web browser:
-- **No modern `https://` TLS streams:** The M-CR510 firmware lacks TLS 1.2/1.3 cipher suites, so direct `https://` streams (or `http://` links that redirect to `https://`) fail with HTTP `500` or refuse to play.
-- **No raw ADTS `AAC` / `AAC+` streams (`audio/aac`, `audio/aacp`):** While the M-CR510's DLNA `GetProtocolInfo` profile supports `AAC_ISO` inside MP4/M4A file containers, live internet radio directories serve AAC as raw ADTS byte streams (`audio/aac` / `audio/aacp`), which trigger **`File Format Error`** on the M-CR510 (for example, Radio Swiss Jazz's `aacp` feeds fail while its plain HTTP `MP3 128 kbps` feed plays cleanly).
+- **No direct TLS 1.2/1.3 (`https://`):** The M-CR510 rejects `https://` URLs directly with UPnP error `600`. **marantzControl** solves this automatically in two steps: first it checks whether the broadcaster still serves the stream over plain `http://` (allowing direct playback that continues even after you close the app); if the server strictly requires `https://`, **marantzControl** transparently starts a local `HTTPS → HTTP` relay on your PC (keep **marantzControl** open while listening to relayed stations).
+- **No raw ADTS `AAC` / `AAC+` streams (`audio/aac`, `audio/aacp`):** While the M-CR510's DLNA `GetProtocolInfo` profile supports `AAC_ISO` inside MP4/M4A file containers, live internet radio directories serve AAC as raw ADTS byte streams (`audio/aac` / `audio/aacp`), which trigger **`File Format Error`** on the M-CR510 (for example, Radio Swiss Jazz's `aacp` feeds fail while its `MP3 128 kbps` feed plays cleanly).
 - **No Ogg Vorbis / Opus or HLS (`m3u8`):** Not supported by the M-CR510 DLNA decoder.
 
 **How marantzControl handles this:**
-- Keep **`M-CR510 compatible`** checked (default) to list only plain `http://` **MP3, FLAC, WAV, and WMA** streams.
-- If a station still has an HTTP redirect to `HTTPS` or serves `audio/aac` despite being tagged `MP3` in the directory, **marantzControl** checks redirects and the `Content-Type` header before pushing to the receiver and shows a clear message in the Web Radio Browser window.
-- Uncheck **`M-CR510 compatible`** if you want to inspect all feeds for a station (incompatible feeds are clearly labeled `HTTPS (unsupported)` or `AAC (unsupported)`).
+- Keep **`M-CR510 compatible`** checked (default) to list playable **MP3, FLAC, WAV, and WMA** streams (`HTTP Direct` and `HTTPS (Auto HTTP / Relay)`).
+- Before pushing to the receiver, **marantzControl** probes redirects and `Content-Type` headers (also rejecting mislabelled `play.aac` / `m3u8` URLs) so incompatible streams fail cleanly with an explanation instead of silently breaking playback.
+- Uncheck **`M-CR510 compatible`** if you want to inspect all feeds for a station (incompatible feeds are labeled `HLS (unsupported)` or `AAC (unsupported)`).
 
-### Web Radio fails to connect or start on Port 8080
+### Web Radio fails to connect, or OLED shows `Relay Blocked`
 1. Make sure you are **Connected** (or using **Demo Mode**) in the main window and the M-CR510 is on the same LAN.
-2. Check Windows Firewall (`Private` network profile) so outbound local TCP to Port **`8080`** on the receiver is allowed.
-3. Open the **Console** (`^ CONSOLE` / `F12`) to inspect exact `UPnP SetAVTransportURI` / `Play` requests and responses.
-4. Try another quality variant or station — individual public radio servers in `radio-browser.info` occasionally go offline or change URLs.
+2. Check Windows Defender Firewall (`Private` network profile) so outbound local TCP to Port **`8080`** on the receiver is allowed.
+3. If playback of an **HTTPS-only** station reports **`Relay Blocked`**, Windows Defender Firewall blocked the M-CR510 from connecting inbound to **marantzControl**'s ephemeral local `HTTPS → HTTP` relay socket. Set your Wi-Fi/Ethernet network profile in Windows to **Private** and allow **`marantz-cr510.exe`** on Private networks in Windows Firewall, then try the station again.
+4. Open the **Console** (`^ CONSOLE` / `F12`) to inspect exact `UPnP SetAVTransportURI` / `Play` / local relay logs.
+5. Try another quality variant or station — individual public radio servers in `radio-browser.info` occasionally go offline or change URLs.
 
 ### Why Web Radio streams use `☆ Save` instead of hardware slots `FV01`–`FV50`
 When **marantzControl** pushes a station via UPnP, the M-CR510 plays it under its **`Media Server`** engine (type `01`), not its built-in **`Internet Radio`** vTuner engine (type `00`). Even if you press **Add Current** (`FV MEM`) while listening, the receiver saves a Media Server entry that shows `---- empty ----` (`NO_MEDIA_PRESENT`) when recalled standalone.

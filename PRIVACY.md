@@ -26,7 +26,7 @@ When you click **Connect**, **Scan LAN**, or start a Web Radio stream, the appli
 - **HTTP Port 8080** (local UPnP/DLNA `AVTransport` playback when starting a station from the Web Radio Browser)
 - **UDP Ports 5353 (mDNS) and 1900 (SSDP/UPnP)** during manual **Scan LAN** device discovery
 
-Only when you explicitly open or search inside the optional **Web Radio Browser** window does the application make HTTPS `GET` requests to the free, open-source community **Radio Browser** API (`*.api.radio-browser.info`, plus checking plain `http://` radio stream redirect headers when starting a stream) to retrieve public station listings. No personal information, device identifiers, or tracking headers are sent, and no background cloud calls happen unless you open the Web Radio Browser.
+Only when you explicitly open or search inside the optional **Web Radio Browser** window does the application make HTTPS `GET` requests to the free, open-source community **Radio Browser** API (`*.api.radio-browser.info`) to retrieve public station listings. When you start a radio station, **marantzControl** checks stream redirect/`Content-Type` headers, and — for stations that strictly require `https://` (which the 2013 M-CR510 cannot decode natively) — fetches the selected public audio stream over Windows `WinHTTP` and relays it strictly over your local LAN to the configured M-CR510 IP address (not as an open proxy). No personal information, device identifiers, or tracking headers are sent, and no background cloud calls happen unless you open the Web Radio Browser.
 
 ## 4. Third-Party Services & SDKs
 

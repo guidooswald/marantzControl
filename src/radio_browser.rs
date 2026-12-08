@@ -54,9 +54,15 @@ pub struct StreamVariant {
 }
 
 impl StreamVariant {
-    /// Returns `true` if the 2013 Marantz M-CR510 can play this stream over UPnP `AVTransport`.
+    /// Returns `true` if the variant URL uses `http://` or `https://`.
+    pub fn is_supported_scheme(&self) -> bool {
+        let trimmed = self.url.trim();
+        trimmed.starts_with("http://") || trimmed.starts_with("https://")
+    }
+
+    /// Returns `true` if the 2013 Marantz M-CR510 can play this stream directly or via HTTPS downgrade/relay.
     pub fn is_mcr510_compatible(&self) -> bool {
-        self.is_http && !self.is_hls && is_compatible_codec(&self.codec)
+        self.is_supported_scheme() && !self.is_hls && is_compatible_codec(&self.codec)
     }
 
     /// Formats a concise badge string such as `"FLAC · Lossless"` or `"MP3 · 320 kbps"`.
@@ -376,8 +382,8 @@ pub fn is_compatible_codec(codec: &str) -> bool {
 
 /// Ordering key ranking highest compatible quality first.
 ///
-/// Order: `(compatible, lossless, bitrate_kbps, codec_tier, votes)`.
-pub fn quality_score(variant: &StreamVariant) -> (u8, u8, u32, u8, u32) {
+/// Order: `(compatible, lossless, bitrate_kbps, codec_tier, is_plain_http, votes)`.
+pub fn quality_score(variant: &StreamVariant) -> (u8, u8, u32, u8, u8, u32) {
     let upper = variant.codec.trim().to_ascii_uppercase();
     let is_lossless = matches!(upper.as_str(), "FLAC" | "WAV");
     let codec_tier = match upper.as_str() {
@@ -391,6 +397,7 @@ pub fn quality_score(variant: &StreamVariant) -> (u8, u8, u32, u8, u32) {
         u8::from(is_lossless),
         variant.bitrate,
         codec_tier,
+        u8::from(variant.is_http),
         variant.votes,
     )
 }
@@ -468,12 +475,22 @@ pub fn group_and_rank_stations(
             continue;
         }
 
+        let path_no_query = chosen_url
+            .split('?')
+            .next()
+            .unwrap_or(&chosen_url)
+            .to_ascii_lowercase();
         let is_http = chosen_url.starts_with("http://");
-        let is_hls = item.hls == 1;
+        let is_hls = item.hls == 1 || path_no_query.ends_with(".m3u8");
+        let codec = if path_no_query.ends_with(".aac") || path_no_query.ends_with(".aacp") {
+            "AAC".to_string()
+        } else {
+            item.codec.trim().to_ascii_uppercase()
+        };
         let variant = StreamVariant {
             stationuuid: item.stationuuid,
             url: chosen_url.clone(),
-            codec: item.codec.trim().to_ascii_uppercase(),
+            codec,
             bitrate: item.bitrate,
             is_http,
             is_hls,
@@ -778,6 +795,22 @@ fn demo_stations(query: &RadioSearchQuery) -> Vec<RadioStationGroup> {
             bitrate: 192,
             votes: 8500,
             clickcount: 44100,
+            ..Default::default()
+        },
+        RadioStationRaw {
+            stationuuid: "demo-swr3-mp3".into(),
+            name: "SWR3".into(),
+            url_resolved: "https://liveradio.swr.de/sw282p3/swr3/play.mp3".into(),
+            homepage: "https://www.swr3.de".into(),
+            tags: "pop, rock, news, top 40".into(),
+            country: "Germany".into(),
+            countrycode: "DE".into(),
+            state: "Baden-Württemberg".into(),
+            language: "german".into(),
+            codec: "MP3".into(),
+            bitrate: 128,
+            votes: 8900,
+            clickcount: 64000,
             ..Default::default()
         },
         RadioStationRaw {
@@ -1179,17 +1212,21 @@ mod tests {
             },
         ];
 
-        // With http_only = true, both raw AAC and HTTPS variants are excluded; FLAC -> 320 MP3 -> 128 MP3 remain
-        let q_http = RadioSearchQuery::default();
-        let groups = group_and_rank_stations(raw.clone(), &q_http);
+        // With http_only = true (M-CR510 compatible), raw AAC is excluded while HTTPS MP3 is included;
+        // at equal 320 kbps MP3, plain HTTP outranks HTTPS.
+        let q_compat = RadioSearchQuery::default();
+        let groups = group_and_rank_stations(raw.clone(), &q_compat);
         assert_eq!(groups.len(), 1);
         let g = &groups[0];
-        assert_eq!(g.variants.len(), 3);
+        assert_eq!(g.variants.len(), 4);
         assert_eq!(g.best_variant().codec, "FLAC");
         assert_eq!(g.variants[1].bitrate, 320);
-        assert_eq!(g.variants[2].bitrate, 128);
+        assert!(g.variants[1].is_http);
+        assert_eq!(g.variants[2].bitrate, 320);
+        assert!(!g.variants[2].is_http);
+        assert_eq!(g.variants[3].bitrate, 128);
 
-        // With http_only = false, compatible streams still outrank incompatible AAC & HTTPS variants
+        // With http_only = false, compatible streams still outrank incompatible AAC variants
         let q_all = RadioSearchQuery {
             http_only: false,
             ..Default::default()
@@ -1197,8 +1234,73 @@ mod tests {
         let groups_all = group_and_rank_stations(raw, &q_all);
         assert_eq!(groups_all[0].variants.len(), 5);
         assert_eq!(groups_all[0].best_variant().codec, "FLAC");
-        assert!(!groups_all[0].variants[3].is_mcr510_compatible());
+        assert!(groups_all[0].variants[2].is_mcr510_compatible());
         assert!(!groups_all[0].variants[4].is_mcr510_compatible());
+    }
+
+    #[test]
+    fn treats_mislabelled_aac_and_m3u8_urls_as_incompatible() {
+        let raw = vec![
+            RadioStationRaw {
+                stationuuid: "u-swr3-mp3".into(),
+                name: "SWR3".into(),
+                url_resolved: "https://liveradio.swr.de/sw282p3/swr3/play.mp3".into(),
+                country: "Germany".into(),
+                countrycode: "DE".into(),
+                codec: "MP3".into(),
+                bitrate: 128,
+                ..Default::default()
+            },
+            RadioStationRaw {
+                stationuuid: "u-swr3-fake-aac".into(),
+                name: "SWR3".into(),
+                url_resolved: "https://liveradio.swr.de/sw331ch/swr3/play.aac".into(),
+                country: "Germany".into(),
+                countrycode: "DE".into(),
+                codec: "MP3".into(),
+                bitrate: 128,
+                ..Default::default()
+            },
+            RadioStationRaw {
+                stationuuid: "u-swr3-hls".into(),
+                name: "SWR3".into(),
+                url_resolved: "https://liveradio.swr.de/sw73hl2/swr3/play.m3u8?token=abc".into(),
+                country: "Germany".into(),
+                countrycode: "DE".into(),
+                codec: "MP3".into(),
+                bitrate: 128,
+                hls: 0,
+                ..Default::default()
+            },
+        ];
+
+        let compat = group_and_rank_stations(raw.clone(), &RadioSearchQuery::default());
+        assert_eq!(compat.len(), 1);
+        assert_eq!(compat[0].variants.len(), 1);
+        assert!(compat[0].variants[0].url.ends_with("play.mp3"));
+
+        let all = group_and_rank_stations(
+            raw,
+            &RadioSearchQuery {
+                http_only: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(all[0].variants.len(), 3);
+        let aac_var = all[0]
+            .variants
+            .iter()
+            .find(|v| v.url.ends_with("play.aac"))
+            .expect("aac variant present");
+        let hls_var = all[0]
+            .variants
+            .iter()
+            .find(|v| v.url.contains("play.m3u8"))
+            .expect("hls variant present");
+        assert_eq!(aac_var.codec, "AAC");
+        assert!(!aac_var.is_mcr510_compatible());
+        assert!(hls_var.is_hls);
+        assert!(!hls_var.is_mcr510_compatible());
     }
 
     #[test]

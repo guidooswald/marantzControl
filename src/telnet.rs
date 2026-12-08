@@ -469,6 +469,7 @@ fn worker_loop(
     let mut last_osd_poll = Instant::now() - MIN_AUTO_OSD_GAP;
     let mut pending_upnp_check: Option<(Instant, String)> = None;
     let mut upnp_error_station: Option<String> = None;
+    let mut https_relay: Option<crate::relay::HttpsRelaySession> = None;
     let mut read_tmp = [0u8; 2048];
 
     loop {
@@ -484,6 +485,9 @@ fn worker_loop(
                     pending_osd_refreshes.clear();
                     pending_upnp_check = None;
                     upnp_error_station = None;
+                    if let Some(r) = https_relay.take() {
+                        r.stop();
+                    }
                     tx_queue.clear();
 
                     emit_log(&event_tx, &egui_ctx, LogDirection::Sys, format!("Connecting to {host}:{port}..."));
@@ -523,6 +527,9 @@ fn worker_loop(
                     pending_osd_refreshes.clear();
                     pending_upnp_check = None;
                     upnp_error_station = None;
+                    if let Some(r) = https_relay.take() {
+                        r.stop();
+                    }
                     conn = None;
                     connected_host = None;
                     http_osd.reset();
@@ -539,6 +546,9 @@ fn worker_loop(
                     pending_osd_refreshes.clear();
                     pending_upnp_check = None;
                     upnp_error_station = None;
+                    if let Some(r) = https_relay.take() {
+                        r.stop();
+                    }
                     tx_queue.clear();
                     let sim = DemoSim::new();
                     DemoSim::init_state(&mut state);
@@ -558,12 +568,15 @@ fn worker_loop(
                             "Rejected multi-line Telnet command.",
                         );
                     } else if !clean.is_empty() {
-                        if clean.starts_with("SI")
-                            || clean.starts_with("FV")
+                        if (clean.starts_with("SI") && clean != "SI?")
+                            || (clean.starts_with("FV") && clean != "FV ?")
                             || clean == "PWSTANDBY"
                         {
                             pending_upnp_check = None;
                             upnp_error_station = None;
+                            if let Some(r) = https_relay.take() {
+                                r.stop();
+                            }
                         }
                         tx_queue.push_back(clean.to_string());
                     }
@@ -639,6 +652,9 @@ fn worker_loop(
                 ClientAction::RecallFavorite(slot) => {
                     pending_upnp_check = None;
                     upnp_error_station = None;
+                    if let Some(r) = https_relay.take() {
+                        r.stop();
+                    }
                     let clamped = slot.clamp(1, 50);
                     if demo.is_some() {
                         tx_queue.push_back(format_favorite_recall(clamped));
@@ -713,6 +729,10 @@ fn worker_loop(
                     bitrate,
                     tags,
                 } => {
+                    if let Some(r) = https_relay.take() {
+                        r.stop();
+                    }
+                    pending_upnp_check = None;
                     let quality_desc = if bitrate > 0 {
                         format!("{codec} {bitrate} kbps")
                     } else {
@@ -748,10 +768,15 @@ fn worker_loop(
                             LogDirection::Rx,
                             format!("UPnP HTTP 200 Play — {name} ({quality_desc})"),
                         );
+                        let scheme_note = if url.starts_with("https://") {
+                            ", HTTPS via auto-downgrade/relay"
+                        } else {
+                            ""
+                        };
                         let _ = event_tx.send(TelnetEvent::StateUpdated(Box::new(state.clone())));
                         let _ = event_tx.send(TelnetEvent::WebRadioStatus {
                             playing_url: Some(url),
-                            message: format!("Playing {name} ({quality_desc}) in Demo Mode"),
+                            message: format!("Playing {name} ({quality_desc}{scheme_note}) in Demo Mode"),
                             is_error: false,
                         });
                         egui_ctx.request_repaint();
@@ -761,18 +786,105 @@ fn worker_loop(
                         {
                             tx_queue.push_back("PWON".to_string());
                         }
-                        let res = crate::upnp::push_radio_stream(
-                            host,
-                            &name,
-                            &tags,
-                            &url,
-                            &codec,
-                            |kind, msg| {
-                                emit_log(&event_tx, &egui_ctx, http_log_to_telnet(kind), msg);
-                            },
-                        );
-                        match res {
-                            Ok(_final_url) => {
+                        let resolution = crate::upnp::resolve_stream_target(&url);
+                        let playback_res: Result<(String, Option<crate::relay::HttpsRelaySession>), String> =
+                            match resolution {
+                                Ok(crate::upnp::StreamResolution::DirectHttp {
+                                    url: direct_url,
+                                    downgraded_from_https,
+                                }) => {
+                                    if downgraded_from_https {
+                                        emit_log(
+                                            &event_tx,
+                                            &egui_ctx,
+                                            LogDirection::Sys,
+                                            format!("Downgraded HTTPS stream to direct HTTP -> {direct_url}"),
+                                        );
+                                    }
+                                    crate::upnp::push_resolved_radio_stream(
+                                        host,
+                                        &name,
+                                        &tags,
+                                        &direct_url,
+                                        &codec,
+                                        |kind, msg| {
+                                            emit_log(&event_tx, &egui_ctx, http_log_to_telnet(kind), msg);
+                                        },
+                                    )
+                                    .map(|_| {
+                                        let status_msg = if downgraded_from_https {
+                                            format!(
+                                                "Playing {name} ({quality_desc}) on M-CR510 (direct HTTP)"
+                                            )
+                                        } else {
+                                            format!("Playing {name} ({quality_desc}) on M-CR510")
+                                        };
+                                        (status_msg, None)
+                                    })
+                                }
+                                Ok(crate::upnp::StreamResolution::NeedsHttpsRelay {
+                                    https_url,
+                                    reason,
+                                }) => {
+                                    emit_log(
+                                        &event_tx,
+                                        &egui_ctx,
+                                        LogDirection::Sys,
+                                        format!(
+                                            "{reason} — starting local HTTPS → HTTP relay for {https_url}"
+                                        ),
+                                    );
+                                    match crate::relay::HttpsRelaySession::start(
+                                        host,
+                                        &https_url,
+                                        &codec,
+                                        |kind, msg| {
+                                            emit_log(
+                                                &event_tx,
+                                                &egui_ctx,
+                                                http_log_to_telnet(kind),
+                                                msg,
+                                            );
+                                        },
+                                    ) {
+                                        Ok(relay) => {
+                                            let push_res = crate::upnp::push_resolved_radio_stream(
+                                                host,
+                                                &name,
+                                                &tags,
+                                                relay.relay_url(),
+                                                relay.effective_codec(),
+                                                |kind, msg| {
+                                                    emit_log(
+                                                        &event_tx,
+                                                        &egui_ctx,
+                                                        http_log_to_telnet(kind),
+                                                        msg,
+                                                    );
+                                                },
+                                            );
+                                            match push_res {
+                                                Ok(_) => Ok((
+                                                    format!(
+                                                        "Playing {name} ({quality_desc}) via local HTTPS relay (keep app open)"
+                                                    ),
+                                                    Some(relay),
+                                                )),
+                                                Err(e) => {
+                                                    relay.stop();
+                                                    Err(e)
+                                                }
+                                            }
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                                Err(e) => Err(e),
+                            };
+
+                        match playback_res {
+                            Ok((status_msg, new_relay)) => {
+                                https_relay = new_relay;
                                 upnp_error_station = None;
                                 if !tx_queue.iter().any(|q| q == "SI?") {
                                     tx_queue.push_back("SI?".to_string());
@@ -791,7 +903,7 @@ fn worker_loop(
                                 );
                                 let _ = event_tx.send(TelnetEvent::WebRadioStatus {
                                     playing_url: Some(url),
-                                    message: format!("Playing {name} ({quality_desc}) on M-CR510"),
+                                    message: status_msg,
                                     is_error: false,
                                 });
                                 egui_ctx.request_repaint();
@@ -818,6 +930,9 @@ fn worker_loop(
                 ClientAction::StopWebRadio => {
                     pending_upnp_check = None;
                     upnp_error_station = None;
+                    if let Some(r) = https_relay.take() {
+                        r.stop();
+                    }
                     if demo.is_some() {
                         state.nse_lines[0].text = "Web Radio Stopped".to_string();
                         emit_log(
@@ -947,21 +1062,47 @@ fn worker_loop(
                     && (info.status == "ERROR_OCCURRED"
                         || matches!(info.state.as_str(), "STOPPED" | "NO_MEDIA_PRESENT"))
                 {
+                    let relay_unreached =
+                        https_relay.as_ref().is_some_and(|r| r.client_connections() == 0);
+                    if let Some(r) = https_relay.take() {
+                        r.stop();
+                    }
                     upnp_error_station = Some(station_name.clone());
-                    emit_log(
-                        &event_tx,
-                        &egui_ctx,
-                        LogDirection::Sys,
-                        format!(
-                            "M-CR510 playback error for {station_name} (state: {}, status: {})",
-                            info.state, info.status
-                        ),
-                    );
+                    let (oled_err, status_msg) = if relay_unreached {
+                        emit_log(
+                            &event_tx,
+                            &egui_ctx,
+                            LogDirection::Sys,
+                            format!(
+                                "M-CR510 could not reach local HTTPS relay for {station_name} — check Windows Defender Firewall (Private network)."
+                            ),
+                        );
+                        (
+                            "Relay Blocked".to_string(),
+                            "M-CR510 could not reach the local HTTPS relay — allow marantz-cr510.exe on your Private network in Windows Firewall and try again.".to_string(),
+                        )
+                    } else {
+                        emit_log(
+                            &event_tx,
+                            &egui_ctx,
+                            LogDirection::Sys,
+                            format!(
+                                "M-CR510 playback error for {station_name} (state: {}, status: {})",
+                                info.state, info.status
+                            ),
+                        );
+                        (
+                            "Server Error".to_string(),
+                            format!(
+                                "M-CR510 reported Server Error for {station_name} — try another quality or station."
+                            ),
+                        )
+                    };
                     let mut err_lines: [crate::protocol::NseLine; 9] =
                         std::array::from_fn(|_| crate::protocol::NseLine::default());
                     err_lines[0].text = "Web Radio".to_string();
                     err_lines[1] = crate::protocol::NseLine {
-                        text: "Server Error".to_string(),
+                        text: oled_err,
                         is_cursor: true,
                         ..Default::default()
                     };
@@ -970,9 +1111,7 @@ fn worker_loop(
                     let _ = event_tx.send(TelnetEvent::StateUpdated(Box::new(state.clone())));
                     let _ = event_tx.send(TelnetEvent::WebRadioStatus {
                         playing_url: None,
-                        message: format!(
-                            "M-CR510 reported Server Error for {station_name} — try another quality or station."
-                        ),
+                        message: status_msg,
                         is_error: true,
                     });
                     egui_ctx.request_repaint();
@@ -1005,6 +1144,11 @@ fn worker_loop(
                     conn = None;
                     connected_host = None;
                     http_osd.reset();
+                    pending_upnp_check = None;
+                    upnp_error_station = None;
+                    if let Some(r) = https_relay.take() {
+                        r.stop();
+                    }
                     let _ = event_tx.send(TelnetEvent::Disconnected(Some(e.to_string())));
                 }
             }
@@ -1024,6 +1168,11 @@ fn worker_loop(
                     conn = None;
                     connected_host = None;
                     http_osd.reset();
+                    pending_upnp_check = None;
+                    upnp_error_station = None;
+                    if let Some(r) = https_relay.take() {
+                        r.stop();
+                    }
                     let _ = event_tx.send(TelnetEvent::Disconnected(Some("Remote closed connection".to_string())));
                 }
                 Ok(n) => {
@@ -1038,6 +1187,11 @@ fn worker_loop(
                         conn = None;
                         connected_host = None;
                         http_osd.reset();
+                        pending_upnp_check = None;
+                        upnp_error_station = None;
+                        if let Some(r) = https_relay.take() {
+                            r.stop();
+                        }
                         let _ = event_tx.send(TelnetEvent::Disconnected(Some(
                             "Telnet RX buffer limit exceeded".to_string(),
                         )));
@@ -1070,6 +1224,11 @@ fn worker_loop(
                     conn = None;
                     connected_host = None;
                     http_osd.reset();
+                    pending_upnp_check = None;
+                    upnp_error_station = None;
+                    if let Some(r) = https_relay.take() {
+                        r.stop();
+                    }
                     let _ = event_tx.send(TelnetEvent::Disconnected(Some(e.to_string())));
                 }
             }

@@ -87,25 +87,134 @@ pub fn unsupported_stream_content_type(ct: &str) -> Option<&'static str> {
     }
 }
 
-/// Validates an `http://` audio URL through up to 5 HTTP redirects, catching `https://` upgrades
-/// and unsupported `Content-Type` streams (`audio/aac`, `audio/ogg`, HLS), and returns the hop chain.
-pub fn resolve_http_stream_chain(url: &str) -> Result<Vec<String>, String> {
-    let mut current = url.trim().to_string();
-    if current.starts_with("https://") {
-        return Err(
-            "This stream uses HTTPS, which the 2013 Marantz M-CR510 cannot play directly. Select an HTTP quality or another station."
-                .to_string(),
-        );
-    }
-    if !current.starts_with("http://") {
-        return Err("Only http:// audio streams can be pushed directly to the M-CR510.".to_string());
-    }
+/// Result of resolving an `http://` or `https://` web radio URL for M-CR510 playback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamResolution {
+    DirectHttp {
+        url: String,
+        downgraded_from_https: bool,
+    },
+    NeedsHttpsRelay {
+        https_url: String,
+        reason: String,
+    },
+}
 
+/// Converts an `https://` URL on the default TLS port (`443` or omitted) into a plain `http://`
+/// candidate so stations that still serve unencrypted audio can play directly on the M-CR510.
+///
+/// Explicit non-443 TLS ports (such as `:8443`) return `None` to go straight to the local relay.
+pub fn http_downgrade_candidate(https_url: &str) -> Option<String> {
+    let after_scheme = https_url.trim().strip_prefix("https://")?;
+    let (authority, path) = match after_scheme.find('/') {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, "/"),
+    };
+    if authority.is_empty()
+        || authority.chars().any(|c| c.is_ascii_whitespace() || (c as u32) < 0x20)
+        || path.chars().any(|c| c.is_ascii_whitespace() || (c as u32) < 0x20)
+    {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let host = &authority[..=close + 1];
+        let after = &rest[close + 1..];
+        if after.is_empty() {
+            return Some(format!("http://{authority}{path}"));
+        }
+        if after == ":443" {
+            return Some(format!("http://{host}{path}"));
+        }
+        return None;
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if port_str == "443" {
+            return Some(format!("http://{host}{path}"));
+        }
+        if port_str.parse::<u16>().is_ok() {
+            return None;
+        }
+    }
+    Some(format!("http://{authority}{path}"))
+}
+
+fn is_non_audio_text_content_type(ct: &str) -> bool {
+    let media_type = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    media_type.starts_with("text/")
+        || media_type == "application/xhtml+xml"
+        || media_type == "application/xml"
+        || media_type == "application/json"
+}
+
+fn probe_http_downgrade_chain(http_url: &str) -> Result<Option<Vec<String>>, String> {
+    let mut current = http_url.to_string();
     let mut hops = vec![current.clone()];
     for _ in 0..MAX_REDIRECT_HOPS {
         let Some((status, location, content_type)) = probe_http_redirect(&current) else {
-            // Transient probe error/timeout: still return the validated http:// hops collected so far.
-            return Ok(hops);
+            return Ok(None);
+        };
+        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if status != 200 {
+                return Ok(None);
+            }
+            if let Some(ct) = content_type.as_deref() {
+                if let Some(label) = unsupported_stream_content_type(ct) {
+                    return Err(format!(
+                        "This stream serves {label}, which the M-CR510 DLNA renderer cannot play (File Format Error). Try an MP3 or FLAC quality or another station."
+                    ));
+                }
+                if is_non_audio_text_content_type(ct) {
+                    return Ok(None);
+                }
+            }
+            return Ok(Some(hops));
+        }
+        let Some(loc) = location else {
+            return Ok(None);
+        };
+        let next = resolve_redirect_target(&current, &loc);
+        if !next.starts_with("http://") || hops.contains(&next) {
+            return Ok(None);
+        }
+        hops.push(next.clone());
+        current = next;
+    }
+    Ok(None)
+}
+
+/// Resolves an `http://` or `https://` radio stream URL into either a clean direct `http://` target
+/// or an instruction to bridge the stream through the local `HTTPS -> HTTP` relay.
+pub fn resolve_stream_target(url: &str) -> Result<StreamResolution, String> {
+    let current_trimmed = url.trim();
+    if current_trimmed.chars().any(|c| c.is_ascii_whitespace() || (c as u32) < 0x20) {
+        return Err("Invalid whitespace or control character in stream URL.".to_string());
+    }
+
+    if current_trimmed.starts_with("https://") {
+        if let Some(http_url) = http_downgrade_candidate(current_trimmed)
+            && let Some(hops) = probe_http_downgrade_chain(&http_url)?
+        {
+            return Ok(StreamResolution::DirectHttp {
+                url: choose_best_hop_url(&hops),
+                downgraded_from_https: true,
+            });
+        }
+        return Ok(StreamResolution::NeedsHttpsRelay {
+            https_url: current_trimmed.to_string(),
+            reason: "Station requires HTTPS".to_string(),
+        });
+    }
+
+    if !current_trimmed.starts_with("http://") {
+        return Err("Only http:// and https:// audio streams are supported.".to_string());
+    }
+
+    let mut current = current_trimmed.to_string();
+    let mut hops = vec![current.clone()];
+    for _ in 0..MAX_REDIRECT_HOPS {
+        let Some((status, location, content_type)) = probe_http_redirect(&current) else {
+            break;
         };
         if !matches!(status, 301 | 302 | 303 | 307 | 308) {
             if let Some(ct) = content_type.as_deref()
@@ -115,33 +224,29 @@ pub fn resolve_http_stream_chain(url: &str) -> Result<Vec<String>, String> {
                     "This stream serves {label}, which the M-CR510 DLNA renderer cannot play (File Format Error). Try an MP3 or FLAC quality or another station."
                 ));
             }
-            return Ok(hops);
+            break;
         }
         let Some(loc) = location else {
-            return Ok(hops);
+            break;
         };
         let next = resolve_redirect_target(&current, &loc);
         if next.starts_with("https://") {
-            return Err(
-                "This stream redirects to HTTPS, which the Marantz M-CR510 cannot play directly. Try another quality or station."
-                    .to_string(),
-            );
+            return Ok(StreamResolution::NeedsHttpsRelay {
+                https_url: next,
+                reason: "Stream redirects to HTTPS".to_string(),
+            });
         }
         if !next.starts_with("http://") || hops.contains(&next) {
-            return Ok(hops);
+            break;
         }
         hops.push(next.clone());
         current = next;
     }
 
-    Ok(hops)
-}
-
-/// Validates an `http://` audio URL and returns the cleanest compatible playback URL along its redirect chain.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn resolve_http_stream_url(url: &str) -> Result<String, String> {
-    let hops = resolve_http_stream_chain(url)?;
-    Ok(choose_best_hop_url(&hops))
+    Ok(StreamResolution::DirectHttp {
+        url: choose_best_hop_url(&hops),
+        downgraded_from_https: false,
+    })
 }
 
 fn resolve_redirect_target(base_url: &str, location: &str) -> String {
@@ -448,17 +553,16 @@ pub fn get_transport_info(host: &str) -> Result<UpnpTransportInfo, String> {
     Ok(parse_transport_info_xml(&body))
 }
 
-/// Pushes an `http://` web radio stream to the M-CR510 via UPnP `AVTransport` (`Stop` -> `SetAVTransportURI` -> `Play`).
-pub fn push_radio_stream<F: FnMut(HttpLogKind, String)>(
+/// Pushes an already-resolved plain `http://` URL (direct or local relay) to the M-CR510
+/// via UPnP `AVTransport` (`Stop` -> `SetAVTransportURI` -> `Play`).
+pub fn push_resolved_radio_stream<F: FnMut(HttpLogKind, String)>(
     host: &str,
     title: &str,
     tags: &str,
-    stream_url: &str,
+    final_url: &str,
     codec: &str,
     mut on_log: F,
 ) -> Result<String, String> {
-    let hops = resolve_http_stream_chain(stream_url)?;
-    let final_url = choose_best_hop_url(&hops);
     let clean_title = if title.trim().is_empty() {
         "Web Radio"
     } else {
@@ -478,7 +582,7 @@ pub fn push_radio_stream<F: FnMut(HttpLogKind, String)>(
     };
 
     let protocol_info = protocol_info_for_codec(codec);
-    let didl = build_didl_lite(clean_title, clean_title, &album, &final_url, protocol_info);
+    let didl = build_didl_lite(clean_title, clean_title, &album, final_url, protocol_info);
 
     // Best-effort Stop first so previous playback state resets cleanly.
     on_log(
@@ -499,7 +603,7 @@ pub fn push_radio_stream<F: FnMut(HttpLogKind, String)>(
     );
     let set_body = format!(
         "<InstanceID>0</InstanceID><CurrentURI>{}</CurrentURI><CurrentURIMetaData>{}</CurrentURIMetaData>",
-        xml_escape(&final_url),
+        xml_escape(final_url),
         xml_escape(&didl),
     );
     match send_soap_action(host, "SetAVTransportURI", &set_body) {
@@ -530,7 +634,7 @@ pub fn push_radio_stream<F: FnMut(HttpLogKind, String)>(
                 HttpLogKind::Rx,
                 format!("UPnP HTTP 200 Play — {clean_title}"),
             );
-            Ok(final_url)
+            Ok(final_url.to_string())
         }
         Ok((code, body)) => {
             let msg = extract_soap_error("Play", code, &body);
@@ -610,11 +714,41 @@ mod tests {
     }
 
     #[test]
-    fn rejects_https_urls_with_clear_message() {
-        let err = resolve_http_stream_url("https://icecast.walmradio.com:8443/classic")
-            .expect_err("https must be rejected");
-        assert!(err.contains("HTTPS"));
-        assert!(err.contains("M-CR510"));
+    fn builds_http_downgrade_candidates() {
+        assert_eq!(
+            http_downgrade_candidate("https://liveradio.swr.de/sw282p3/swr3/play.mp3").as_deref(),
+            Some("http://liveradio.swr.de/sw282p3/swr3/play.mp3")
+        );
+        assert_eq!(
+            http_downgrade_candidate("https://radio.example.com:443/live").as_deref(),
+            Some("http://radio.example.com/live")
+        );
+        assert_eq!(
+            http_downgrade_candidate("https://icecast.walmradio.com:8443/classic"),
+            None
+        );
+        assert_eq!(
+            http_downgrade_candidate("https://[2001:db8::1]:443/stream.mp3").as_deref(),
+            Some("http://[2001:db8::1]/stream.mp3")
+        );
+        assert_eq!(
+            http_downgrade_candidate("https://[2001:db8::1]:8443/stream.mp3"),
+            None
+        );
+    }
+
+    #[test]
+    fn resolves_non_443_https_to_relay_and_rejects_ftp() {
+        assert_eq!(
+            resolve_stream_target("https://icecast.walmradio.com:8443/classic").unwrap(),
+            StreamResolution::NeedsHttpsRelay {
+                https_url: "https://icecast.walmradio.com:8443/classic".to_string(),
+                reason: "Station requires HTTPS".to_string(),
+            }
+        );
+        let err = resolve_stream_target("ftp://example.com/stream.mp3")
+            .expect_err("non-http scheme must be rejected");
+        assert!(err.contains("http://"));
     }
 
     #[test]

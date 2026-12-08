@@ -12,6 +12,7 @@ mod discovery;
 mod http_api;
 mod protocol;
 mod radio_browser;
+mod relay;
 mod telnet;
 mod theme;
 mod upnp;

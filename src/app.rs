@@ -2620,7 +2620,7 @@ impl MarantzApp {
                 let prev_http = self.radio_query.http_only;
                 ui.checkbox(&mut self.radio_query.http_only, "M-CR510 compatible")
                     .on_hover_text(
-                        "Show only plain HTTP MP3/FLAC/WAV/WMA streams supported by the M-CR510 DLNA renderer (excludes HTTPS, HLS, and raw ADTS AAC)",
+                        "Show MP3/FLAC/WAV/WMA streams playable by the M-CR510 (plain HTTP plays directly; HTTPS streams automatically downgrade to HTTP or use the built-in local relay; excludes HLS and raw ADTS AAC)",
                     );
                 if self.radio_query.http_only != prev_http {
                     trigger_search = true;
@@ -3084,8 +3084,8 @@ impl MarantzApp {
                                         } else {
                                             variant.quality_label()
                                         };
-                                        let compat_suffix = if !variant.is_http {
-                                            "HTTPS (unsupported)"
+                                        let compat_suffix = if !variant.is_supported_scheme() {
+                                            "Unsupported URL"
                                         } else if variant.is_hls {
                                             "HLS (unsupported)"
                                         } else if !crate::radio_browser::is_compatible_codec(&variant.codec) {
@@ -3094,8 +3094,10 @@ impl MarantzApp {
                                             } else {
                                                 "Codec unsupported"
                                             }
+                                        } else if variant.is_http {
+                                            "HTTP Direct"
                                         } else {
-                                            "HTTP Ready"
+                                            "HTTPS (Auto HTTP / Relay)"
                                         };
 
                                         let full_caption = format!("{row_lbl}  ·  {compat_suffix}");
@@ -3169,9 +3171,15 @@ impl MarantzApp {
                                         );
                                     } else if !active_var.is_mcr510_compatible() {
                                         ui.label(
-                                            RichText::new("This feed uses HTTPS, HLS, or raw AAC/unsupported codec. Choose an HTTP MP3 or FLAC quality or station.")
+                                            RichText::new("This feed uses HLS or an unsupported codec (raw ADTS AAC / Ogg). Choose an MP3 or FLAC quality or station.")
                                                 .size(10.5)
                                                 .color(self.palette.led_red),
+                                        );
+                                    } else if !active_var.is_http && self.radio_status_msg.is_none() {
+                                        ui.label(
+                                            RichText::new("HTTPS feed: automatically plays direct HTTP if available, or relays via this PC while open.")
+                                                .size(10.0)
+                                                .color(self.palette.text_muted),
                                         );
                                     }
 
