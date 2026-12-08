@@ -152,18 +152,27 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, String), String> {
     Ok((status, body.to_string()))
 }
 
-/// Fetches the receiver's live OSD state via `formNetAudio_StatusXml.xml`, falling back to `AppCommand.xml`.
+/// Fetches the receiver's live OSD state via `formNetAudio_StatusXml.xml`, optionally falling back to `AppCommand.xml`.
+#[allow(dead_code)]
 pub fn fetch_osd(host: &str) -> Result<HttpOsdResult, String> {
-    let status_res = http10_get(host, "/goform/formNetAudio_StatusXml.xml");
-    let mut primary_err: Option<String> = None;
+    fetch_osd_with_fallback(host, true)
+}
 
-    if let Ok((code, body)) = status_res {
-        if code == 200 {
+/// Fetches live OSD state via `formNetAudio_StatusXml.xml`.
+///
+/// Only opens a second port-80 TCP connection (`AppCommand.xml`) when `allow_app_command_fallback` is `true`
+/// and the primary endpoint succeeded with an empty body or `404`. Connect/read errors return immediately so a
+/// struggling GoAhead-Webs daemon is never double-hit.
+pub fn fetch_osd_with_fallback(
+    host: &str,
+    allow_app_command_fallback: bool,
+) -> Result<HttpOsdResult, String> {
+    match http10_get(host, "/goform/formNetAudio_StatusXml.xml") {
+        Ok((200, body)) => {
             let mut parsed = parse_net_audio_status_xml(&body);
-            if parsed.lines.iter().any(|l| !l.text.is_empty()) {
+            if parsed.lines.iter().any(|l| !l.text.is_empty()) || !allow_app_command_fallback {
                 return Ok(parsed);
             }
-            // Fallback/enrichment when formNetAudio_StatusXml.xml has all-empty lines
             if let Ok(app_osd) = fetch_app_command_net_audio(host) {
                 if app_osd.lines.iter().any(|l| !l.text.is_empty()) {
                     return Ok(app_osd);
@@ -172,18 +181,19 @@ pub fn fetch_osd(host: &str) -> Result<HttpOsdResult, String> {
                 parsed.repeat = app_osd.repeat;
                 parsed.shuffle = app_osd.shuffle;
             }
-            return Ok(parsed);
+            Ok(parsed)
         }
-        primary_err = Some(format!("HTTP {code} from formNetAudio_StatusXml.xml"));
-    } else if let Err(e) = status_res {
-        primary_err = Some(e);
+        Ok((code, _)) => {
+            if allow_app_command_fallback || code == 404 {
+                fetch_app_command_net_audio(host).map_err(|app_err| {
+                    format!("HTTP {code} from formNetAudio_StatusXml.xml; {app_err}")
+                })
+            } else {
+                Err(format!("HTTP {code} from formNetAudio_StatusXml.xml"))
+            }
+        }
+        Err(e) => Err(e),
     }
-
-    fetch_app_command_net_audio(host).map_err(|app_err| {
-        primary_err
-            .map(|p| format!("{p}; {app_err}"))
-            .unwrap_or(app_err)
-    })
 }
 
 fn fetch_app_command_net_audio(host: &str) -> Result<HttpOsdResult, String> {

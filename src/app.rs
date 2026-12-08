@@ -20,7 +20,9 @@ use crate::protocol::{
     ReceiverState, SpeakerResponse, TimerSchedule, format_balance_command, format_bass_command,
     format_favorite_delete, format_favorite_store, format_sleep_command, format_treble_command,
 };
-use crate::telnet::{ClientAction, LogDirection, LogEntry, TelnetEvent, TelnetHandle};
+use crate::telnet::{
+    ClientAction, LogDirection, LogEntry, TelnetEvent, TelnetHandle, WindowActivity,
+};
 use crate::theme::HardwarePalette;
 use crate::widgets::{
     bipolar_fader, fit_text_to_width, hardware_source_button, hw_button, hw_button_mono,
@@ -111,6 +113,8 @@ pub struct MarantzApp {
 
     // Tracks which finish was last pushed to Win32 DWM titlebar attributes
     applied_titlebar_theme: Option<ThemeKind>,
+    // Tracks window focus/minimized state so background polling throttles or pauses
+    last_window_activity: WindowActivity,
 
     // Optional automated screenshot capture
     screenshot_path: Option<String>,
@@ -130,7 +134,11 @@ impl MarantzApp {
         palette.apply_to_ctx(&cc.egui_ctx);
         crate::win_chrome::apply_window_theme(cc, &palette);
 
-        let telnet = TelnetHandle::spawn(cc.egui_ctx.clone(), config.input_overrides.clone());
+        let telnet = TelnetHandle::spawn(
+            cc.egui_ctx.clone(),
+            config.input_overrides.clone(),
+            config.osd_poll_secs,
+        );
         let host_input = config.host.clone();
         let port_input = config.port.to_string();
 
@@ -181,6 +189,7 @@ impl MarantzApp {
             log_auto_scroll: true,
             play_pause_toggle: false,
             applied_titlebar_theme: None,
+            last_window_activity: WindowActivity::Focused,
             screenshot_path: opts.screenshot_path,
             screenshot_frames: 0,
             screenshot_requested: false,
@@ -611,9 +620,10 @@ impl MarantzApp {
                     )
                     .clicked()
                     {
+                        let switched = self.active_tab != tab;
                         self.active_tab = tab;
-                        if tab == WorkspaceTab::SourcesBrowse && self.connected {
-                            self.telnet.send(ClientAction::RefreshOsd);
+                        if switched && tab == WorkspaceTab::SourcesBrowse && self.connected {
+                            self.telnet.send(ClientAction::RefreshOsdIfStale);
                         }
                     }
                 }
@@ -673,7 +683,6 @@ impl MarantzApp {
                     if resp.clicked() && self.connected {
                         let cmd = src.to_wire_command(&self.config.input_overrides);
                         self.send_cmd(cmd);
-                        self.telnet.send(ClientAction::RefreshOsd);
                     }
                 }
             });
@@ -1961,6 +1970,36 @@ impl MarantzApp {
                         self.config.volume_soft_limit = new_limit;
                         self.config.save();
                     }
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [86.0, 22.0],
+                            egui::Label::new(
+                                RichText::new("OSD POLL")
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(self.palette.text_secondary),
+                            ),
+                        );
+                        for (label, secs) in [
+                            ("OFF", 0u64),
+                            ("10s", 10),
+                            ("15s", 15),
+                            ("30s", 30),
+                            ("60s", 60),
+                        ] {
+                            let active = self.config.osd_poll_secs == secs;
+                            if hw_button(ui, &self.palette, label, 46.0, 22.0, active, true)
+                                .on_hover_text("Background HTTP OSD poll rate (throttles in background, pauses when minimized)")
+                                .clicked()
+                            {
+                                self.config.osd_poll_secs = secs;
+                                self.config.save();
+                                self.telnet.send(ClientAction::SetOsdPollSecs(secs));
+                            }
+                        }
+                    });
                 });
 
                 ui.add_space(8.0);
@@ -2134,6 +2173,21 @@ impl eframe::App for MarantzApp {
         if self.applied_titlebar_theme != Some(self.config.theme) {
             crate::win_chrome::apply_window_theme(frame, &self.palette);
             self.applied_titlebar_theme = Some(self.config.theme);
+        }
+
+        let activity = ctx.input(|i| {
+            let vp = i.viewport();
+            if vp.minimized.unwrap_or(false) {
+                WindowActivity::Minimized
+            } else if vp.focused.unwrap_or(true) {
+                WindowActivity::Focused
+            } else {
+                WindowActivity::Background
+            }
+        });
+        if activity != self.last_window_activity {
+            self.last_window_activity = activity;
+            self.telnet.send(ClientAction::SetWindowActivity(activity));
         }
 
         self.poll_backend();

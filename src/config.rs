@@ -22,6 +22,9 @@ pub enum ThemeKind {
     Silver,
 }
 
+/// Default background HTTP OSD polling interval (seconds) while focused on a network source.
+pub const DEFAULT_OSD_POLL_SECS: u64 = 15;
+
 /// User configuration persisted locally as formatted JSON.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -36,6 +39,8 @@ pub struct AppConfig {
     pub theme: ThemeKind,
     /// Visual safety marker on the master rotary volume ring (`10..=60`).
     pub volume_soft_limit: u8,
+    /// Background HTTP OSD refresh interval in seconds (`0` = manual + post-command only).
+    pub osd_poll_secs: u64,
     /// Optional user-defined display labels overriding unit Favorite slots `1..=50`.
     pub favorite_labels: BTreeMap<u8, String>,
     /// Customizable `SI...` input source wire codes for firmware alias differences.
@@ -50,6 +55,7 @@ impl Default for AppConfig {
             recent_hosts: Vec::new(),
             theme: ThemeKind::Graphite,
             volume_soft_limit: 50,
+            osd_poll_secs: DEFAULT_OSD_POLL_SECS,
             favorite_labels: BTreeMap::new(),
             input_overrides: InputCodeMap::default(),
         }
@@ -106,5 +112,17 @@ impl AppConfig {
         self.recent_hosts.retain(|x| x != &h);
         self.recent_hosts.insert(0, h);
         self.recent_hosts.truncate(6);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osd_poll_secs_defaults_to_15() {
+        assert_eq!(AppConfig::default().osd_poll_secs, 15);
+        let parsed: AppConfig = serde_json::from_str("{}").expect("deserialize empty json");
+        assert_eq!(parsed.osd_poll_secs, 15);
     }
 }
