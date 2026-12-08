@@ -130,25 +130,18 @@ pub enum CodecFilter {
     #[default]
     All,
     Mp3,
-    Aac,
     Flac,
 }
 
 impl CodecFilter {
     pub fn all() -> &'static [CodecFilter] {
-        &[
-            CodecFilter::All,
-            CodecFilter::Mp3,
-            CodecFilter::Aac,
-            CodecFilter::Flac,
-        ]
+        &[CodecFilter::All, CodecFilter::Mp3, CodecFilter::Flac]
     }
 
     pub fn label(self) -> &'static str {
         match self {
             CodecFilter::All => "All",
             CodecFilter::Mp3 => "MP3",
-            CodecFilter::Aac => "AAC",
             CodecFilter::Flac => "FLAC",
         }
     }
@@ -157,7 +150,6 @@ impl CodecFilter {
         match self {
             CodecFilter::All => None,
             CodecFilter::Mp3 => Some("MP3"),
-            CodecFilter::Aac => Some("AAC"),
             CodecFilter::Flac => Some("FLAC"),
         }
     }
@@ -167,7 +159,6 @@ impl CodecFilter {
         match self {
             CodecFilter::All => true,
             CodecFilter::Mp3 => upper == "MP3",
-            CodecFilter::Aac => matches!(upper.as_str(), "AAC" | "AAC+" | "MP4" | "M4A"),
             CodecFilter::Flac => upper == "FLAC",
         }
     }
@@ -372,10 +363,14 @@ impl SavedWebStation {
 }
 
 /// Returns `true` if the stream codec matches what the Marantz M-CR510 DLNA renderer supports.
+///
+/// Raw ADTS AAC/AAC+ live radio streams (`audio/aac`, `audio/aacp`) trigger a `File Format Error`
+/// on the 2013 M-CR510 (its `GetProtocolInfo` Sink only accepts `AAC_ISO` inside MP4/M4A file
+/// containers), so only `MP3`, `FLAC`, `WAV`, and `WMA` streams are marked compatible.
 pub fn is_compatible_codec(codec: &str) -> bool {
     matches!(
         codec.trim().to_ascii_uppercase().as_str(),
-        "MP3" | "AAC" | "AAC+" | "MP4" | "M4A" | "FLAC" | "WAV" | "WMA"
+        "MP3" | "FLAC" | "WAV" | "WMA"
     )
 }
 
@@ -386,9 +381,8 @@ pub fn quality_score(variant: &StreamVariant) -> (u8, u8, u32, u8, u32) {
     let upper = variant.codec.trim().to_ascii_uppercase();
     let is_lossless = matches!(upper.as_str(), "FLAC" | "WAV");
     let codec_tier = match upper.as_str() {
-        "FLAC" | "WAV" => 4,
-        "MP3" => 3,
-        "AAC" | "AAC+" | "MP4" | "M4A" => 2,
+        "FLAC" | "WAV" => 3,
+        "MP3" => 2,
         "WMA" => 1,
         _ => 0,
     };
@@ -709,15 +703,15 @@ fn demo_stations(query: &RadioSearchQuery) -> Vec<RadioStationGroup> {
             ..Default::default()
         },
         RadioStationRaw {
-            stationuuid: "demo-rp-aac320".into(),
+            stationuuid: "demo-rp-mp3320".into(),
             name: "Radio Paradise (Main Mix)".into(),
-            url_resolved: "http://stream.radioparadise.com/aac-320".into(),
+            url_resolved: "http://stream.radioparadise.com/mp3-320".into(),
             homepage: "https://radioparadise.com".into(),
             tags: "eclectic, rock, indie, audiophile".into(),
             country: "United States".into(),
             countrycode: "US".into(),
             language: "english".into(),
-            codec: "AAC".into(),
+            codec: "MP3".into(),
             bitrate: 320,
             votes: 6200,
             clickcount: 42100,
@@ -770,16 +764,16 @@ fn demo_stations(query: &RadioSearchQuery) -> Vec<RadioStationGroup> {
             ..Default::default()
         },
         RadioStationRaw {
-            stationuuid: "demo-fip-aac".into(),
+            stationuuid: "demo-fip-192".into(),
             name: "FIP".into(),
-            url_resolved: "http://icecast.radiofrance.fr/fip-hifi.aac".into(),
+            url_resolved: "http://icecast.radiofrance.fr/fip-hifi.mp3".into(),
             homepage: "https://www.radiofrance.fr/fip".into(),
             tags: "eclectic, jazz, electronic, world".into(),
             country: "France".into(),
             countrycode: "FR".into(),
             state: "Paris".into(),
             language: "french".into(),
-            codec: "AAC".into(),
+            codec: "MP3".into(),
             bitrate: 192,
             votes: 8500,
             clickcount: 44100,
@@ -1184,18 +1178,17 @@ mod tests {
             },
         ];
 
-        // With http_only = true, HTTPS variant is excluded and FLAC -> 320 MP3 -> 128 MP3 -> 64 AAC remain
+        // With http_only = true, both raw AAC and HTTPS variants are excluded; FLAC -> 320 MP3 -> 128 MP3 remain
         let q_http = RadioSearchQuery::default();
         let groups = group_and_rank_stations(raw.clone(), &q_http);
         assert_eq!(groups.len(), 1);
         let g = &groups[0];
-        assert_eq!(g.variants.len(), 4);
+        assert_eq!(g.variants.len(), 3);
         assert_eq!(g.best_variant().codec, "FLAC");
         assert_eq!(g.variants[1].bitrate, 320);
         assert_eq!(g.variants[2].bitrate, 128);
-        assert_eq!(g.variants[3].bitrate, 64);
 
-        // With http_only = false, compatible streams still outrank incompatible HTTPS streams at the top
+        // With http_only = false, compatible streams still outrank incompatible AAC & HTTPS variants
         let q_all = RadioSearchQuery {
             http_only: false,
             ..Default::default()
@@ -1203,7 +1196,8 @@ mod tests {
         let groups_all = group_and_rank_stations(raw, &q_all);
         assert_eq!(groups_all[0].variants.len(), 5);
         assert_eq!(groups_all[0].best_variant().codec, "FLAC");
-        assert!(!groups_all[0].variants.last().unwrap().is_mcr510_compatible());
+        assert!(!groups_all[0].variants[3].is_mcr510_compatible());
+        assert!(!groups_all[0].variants[4].is_mcr510_compatible());
     }
 
     #[test]

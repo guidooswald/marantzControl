@@ -17,7 +17,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 const IO_TIMEOUT: Duration = Duration::from_millis(3000);
 const REDIRECT_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
 const MAX_SOAP_RESPONSE_BYTES: usize = 65_536;
-const MAX_REDIRECT_HOPS: usize = 3;
+const MAX_REDIRECT_HOPS: usize = 5;
 
 /// Escapes XML special characters (`&`, `<`, `>`, `"`, `'`) cleanly for SOAP and DIDL-Lite payloads.
 pub fn xml_escape(input: &str) -> String {
@@ -74,11 +74,21 @@ pub fn build_didl_lite(
     )
 }
 
-/// Verifies a stream URL uses plain `http://` and follows up to 3 HTTP redirects to catch `https://` upgrades.
-///
-/// The 2013 Marantz M-CR510 firmware lacks modern TLS 1.2/1.3 cipher suites and rejects `https://`
-/// streams. If a transient header probe fails on an `http://` URL, this returns the last `http://`
-/// candidate so the receiver can still attempt direct playback.
+/// Returns an explanatory format label if a stream `Content-Type` is rejected by the M-CR510 DLNA renderer.
+pub fn unsupported_stream_content_type(ct: &str) -> Option<&'static str> {
+    let media_type = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    match media_type.as_str() {
+        "audio/aac" | "audio/aacp" | "audio/x-aac" | "audio/vnd.dlna.adts" => {
+            Some("raw ADTS AAC (`audio/aac`)")
+        }
+        "audio/ogg" | "application/ogg" | "audio/opus" => Some("Ogg/Opus (`audio/ogg`)"),
+        "application/vnd.apple.mpegurl" | "application/x-mpegurl" => Some("HLS playlist (m3u8)"),
+        _ => None,
+    }
+}
+
+/// Verifies a stream URL uses plain `http://`, follows redirects to catch `https://` upgrades,
+/// and rejects unsupported MIME types (such as raw ADTS AAC) that trigger `File Format Error`.
 pub fn resolve_http_stream_url(url: &str) -> Result<String, String> {
     let mut current = url.trim().to_string();
     if current.starts_with("https://") {
@@ -92,11 +102,18 @@ pub fn resolve_http_stream_url(url: &str) -> Result<String, String> {
     }
 
     for _ in 0..MAX_REDIRECT_HOPS {
-        let Some((status, location)) = probe_http_redirect(&current) else {
+        let Some((status, location, content_type)) = probe_http_redirect(&current) else {
             // Transient probe error/timeout: still return the current http:// URL to attempt playback.
             return Ok(current);
         };
         if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(ct) = content_type.as_deref()
+                && let Some(label) = unsupported_stream_content_type(ct)
+            {
+                return Err(format!(
+                    "This stream serves {label}, which the M-CR510 DLNA renderer cannot play (File Format Error). Try an MP3 or FLAC quality or another station."
+                ));
+            }
             return Ok(current);
         }
         let Some(loc) = location else {
@@ -176,7 +193,7 @@ fn parse_http_url_parts(url: &str) -> Option<(String, u16, String)> {
     Some((host, port, path.to_string()))
 }
 
-fn probe_http_redirect(url: &str) -> Option<(u16, Option<String>)> {
+fn probe_http_redirect(url: &str) -> Option<(u16, Option<String>, Option<String>)> {
     let (host, port, path) = parse_http_url_parts(url)?;
     let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
     let addrs: Vec<SocketAddr> = (host_unbracketed, port).to_socket_addrs().ok()?.collect();
@@ -221,15 +238,19 @@ fn probe_http_redirect(url: &str) -> Option<(u16, Option<String>)> {
     let mut lines = header_block.lines();
     let status_line = lines.next()?.trim();
     let status = status_line.split_whitespace().nth(1)?.parse::<u16>().ok()?;
-    let location = lines.find_map(|line| {
-        let (name, val) = line.split_once(':')?;
-        if name.trim().eq_ignore_ascii_case("location") {
-            Some(val.trim().to_string())
-        } else {
-            None
+    let mut location = None;
+    let mut content_type = None;
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            let trimmed_name = name.trim();
+            if trimmed_name.eq_ignore_ascii_case("location") {
+                location = Some(val.trim().to_string());
+            } else if trimmed_name.eq_ignore_ascii_case("content-type") {
+                content_type = Some(val.trim().to_string());
+            }
         }
-    });
-    Some((status, location))
+    }
+    Some((status, location, content_type))
 }
 
 fn validate_lan_host(host: &str) -> Result<&str, String> {
@@ -539,6 +560,15 @@ mod tests {
             .expect_err("https must be rejected");
         assert!(err.contains("HTTPS"));
         assert!(err.contains("M-CR510"));
+    }
+
+    #[test]
+    fn detects_unsupported_stream_content_types() {
+        assert!(unsupported_stream_content_type("audio/aac").is_some());
+        assert!(unsupported_stream_content_type("audio/aacp; charset=utf-8").is_some());
+        assert!(unsupported_stream_content_type("audio/ogg").is_some());
+        assert!(unsupported_stream_content_type("audio/mpeg").is_none());
+        assert!(unsupported_stream_content_type("audio/flac").is_none());
     }
 
     #[test]

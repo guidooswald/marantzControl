@@ -2618,9 +2618,9 @@ impl MarantzApp {
                 }
 
                 let prev_http = self.radio_query.http_only;
-                ui.checkbox(&mut self.radio_query.http_only, "M-CR510 HTTP only")
+                ui.checkbox(&mut self.radio_query.http_only, "M-CR510 compatible")
                     .on_hover_text(
-                        "Hide HTTPS/HLS/unsupported codecs that the 2013 M-CR510 cannot decode directly",
+                        "Show only plain HTTP MP3/FLAC/WAV/WMA streams supported by the M-CR510 DLNA renderer (excludes HTTPS, HLS, and raw ADTS AAC)",
                     );
                 if self.radio_query.http_only != prev_http {
                     trigger_search = true;
@@ -3048,7 +3048,11 @@ impl MarantzApp {
                                         } else if variant.is_hls {
                                             "HLS (unsupported)"
                                         } else if !crate::radio_browser::is_compatible_codec(&variant.codec) {
-                                            "Codec unsupported"
+                                            if variant.codec.trim().to_ascii_uppercase().starts_with("AAC") {
+                                                "AAC (unsupported)"
+                                            } else {
+                                                "Codec unsupported"
+                                            }
                                         } else {
                                             "HTTP Ready"
                                         };
@@ -3121,7 +3125,7 @@ impl MarantzApp {
                                         );
                                     } else if !active_var.is_mcr510_compatible() {
                                         ui.label(
-                                            RichText::new("This feed uses HTTPS, HLS, or an unsupported codec. Choose an HTTP MP3/AAC/FLAC quality or station.")
+                                            RichText::new("This feed uses HTTPS, HLS, or raw AAC/unsupported codec. Choose an HTTP MP3 or FLAC quality or station.")
                                                 .size(10.5)
                                                 .color(self.palette.led_red),
                                         );
