@@ -1,0 +1,559 @@
+//! Zero-dependency UPnP/DLNA `AVTransport:1` client on TCP port `8080` for streaming web radio.
+//!
+//! Pushes plain `http://` audio streams (resolved through any HTTP redirects) directly to the
+//! Marantz M-CR510's embedded DLNA MediaRenderer (`/AVTransport/ctrl`) using `SetAVTransportURI`
+//! and `Play`, and surfaces concise traffic logs for the Console drawer.
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+use crate::http_api::HttpLogKind;
+
+const UPNP_PORT: u16 = 8080;
+const AV_TRANSPORT_PATH: &str = "/AVTransport/ctrl";
+const AV_TRANSPORT_SVC: &str = "urn:schemas-upnp-org:service:AVTransport:1";
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
+const IO_TIMEOUT: Duration = Duration::from_millis(3000);
+const REDIRECT_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
+const MAX_SOAP_RESPONSE_BYTES: usize = 65_536;
+const MAX_REDIRECT_HOPS: usize = 3;
+
+/// Escapes XML special characters (`&`, `<`, `>`, `"`, `'`) cleanly for SOAP and DIDL-Lite payloads.
+pub fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Maps a Radio Browser codec string to an M-CR510 `GetProtocolInfo` Sink DLNA `protocolInfo` value.
+pub fn protocol_info_for_codec(codec: &str) -> &'static str {
+    match codec.trim().to_ascii_uppercase().as_str() {
+        "MP3" => "http-get:*:audio/mpeg:*",
+        "AAC" | "AAC+" | "MP4" | "M4A" => "http-get:*:audio/mp4:*",
+        "FLAC" => "http-get:*:audio/flac:*",
+        "WAV" => "http-get:*:audio/wav:*",
+        "WMA" => "http-get:*:audio/x-ms-wma:*",
+        _ => "http-get:*:audio/mpeg:*",
+    }
+}
+
+/// Builds a DLNA-compatible `<DIDL-Lite>` metadata fragment describing a web radio stream.
+pub fn build_didl_lite(
+    title: &str,
+    artist: &str,
+    album: &str,
+    stream_url: &str,
+    protocol_info: &str,
+) -> String {
+    format!(
+        "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" \
+         xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+         xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">\
+         <item id=\"0\" parentID=\"-1\" restricted=\"1\">\
+         <dc:title>{}</dc:title>\
+         <upnp:artist>{}</upnp:artist>\
+         <upnp:album>{}</upnp:album>\
+         <upnp:class>object.item.audioItem.musicTrack</upnp:class>\
+         <res protocolInfo=\"{}\">{}</res>\
+         </item></DIDL-Lite>",
+        xml_escape(title),
+        xml_escape(artist),
+        xml_escape(album),
+        xml_escape(protocol_info),
+        xml_escape(stream_url),
+    )
+}
+
+/// Verifies a stream URL uses plain `http://` and follows up to 3 HTTP redirects to catch `https://` upgrades.
+///
+/// The 2013 Marantz M-CR510 firmware lacks modern TLS 1.2/1.3 cipher suites and rejects `https://`
+/// streams. If a transient header probe fails on an `http://` URL, this returns the last `http://`
+/// candidate so the receiver can still attempt direct playback.
+pub fn resolve_http_stream_url(url: &str) -> Result<String, String> {
+    let mut current = url.trim().to_string();
+    if current.starts_with("https://") {
+        return Err(
+            "This stream uses HTTPS, which the 2013 Marantz M-CR510 cannot play directly. Select an HTTP quality or another station."
+                .to_string(),
+        );
+    }
+    if !current.starts_with("http://") {
+        return Err("Only http:// audio streams can be pushed directly to the M-CR510.".to_string());
+    }
+
+    for _ in 0..MAX_REDIRECT_HOPS {
+        let Some((status, location)) = probe_http_redirect(&current) else {
+            // Transient probe error/timeout: still return the current http:// URL to attempt playback.
+            return Ok(current);
+        };
+        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            return Ok(current);
+        }
+        let Some(loc) = location else {
+            return Ok(current);
+        };
+        let next = resolve_redirect_target(&current, &loc);
+        if next.starts_with("https://") {
+            return Err(
+                "This stream redirects to HTTPS, which the Marantz M-CR510 cannot play directly. Try another quality or station."
+                    .to_string(),
+            );
+        }
+        if !next.starts_with("http://") || next == current {
+            return Ok(current);
+        }
+        current = next;
+    }
+
+    Ok(current)
+}
+
+fn resolve_redirect_target(base_url: &str, location: &str) -> String {
+    let loc = location.trim();
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return loc.to_string();
+    }
+    if let Some(after_scheme) = base_url.strip_prefix("http://") {
+        let authority = after_scheme.split('/').next().unwrap_or("");
+        if let Some(rest) = loc.strip_prefix("//") {
+            return format!("http://{rest}");
+        }
+        if loc.starts_with('/') {
+            return format!("http://{authority}{loc}");
+        }
+        let path_part = after_scheme.find('/').map(|idx| &after_scheme[idx..]).unwrap_or("/");
+        let dir = match path_part.rfind('/') {
+            Some(pos) => &path_part[..=pos],
+            None => "/",
+        };
+        return format!("http://{authority}{dir}{loc}");
+    }
+    loc.to_string()
+}
+
+fn parse_http_url_parts(url: &str) -> Option<(String, u16, String)> {
+    let after_scheme = url.strip_prefix("http://")?;
+    let (authority, path) = match after_scheme.find('/') {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, "/"),
+    };
+    if authority.is_empty() {
+        return None;
+    }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let h = &rest[..close];
+        let after = &rest[close + 1..];
+        let p = after
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(80);
+        (format!("[{h}]"), p)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        if let Ok(p) = p_str.parse::<u16>() {
+            (h.to_string(), p)
+        } else {
+            (authority.to_string(), 80)
+        }
+    } else {
+        (authority.to_string(), 80)
+    };
+    if host.chars().any(|c| c.is_ascii_whitespace() || (c as u32) < 0x20)
+        || path.chars().any(|c| c.is_ascii_whitespace() || (c as u32) < 0x20)
+    {
+        return None;
+    }
+    Some((host, port, path.to_string()))
+}
+
+fn probe_http_redirect(url: &str) -> Option<(u16, Option<String>)> {
+    let (host, port, path) = parse_http_url_parts(url)?;
+    let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    let addrs: Vec<SocketAddr> = (host_unbracketed, port).to_socket_addrs().ok()?.collect();
+    let addr = *addrs.first()?;
+
+    let mut stream = TcpStream::connect_timeout(&addr, REDIRECT_PROBE_TIMEOUT).ok()?;
+    let _ = stream.set_read_timeout(Some(REDIRECT_PROBE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(REDIRECT_PROBE_TIMEOUT));
+
+    let req = format!(
+        "GET {path} HTTP/1.0\r\nHost: {host}\r\nUser-Agent: WinampMPEG/5.0\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let _ = stream.flush();
+
+    let mut head_bytes = Vec::with_capacity(2048);
+    let mut buf = [0u8; 512];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                head_bytes.extend_from_slice(&buf[..n]);
+                if head_bytes.windows(4).any(|w| w == b"\r\n\r\n")
+                    || head_bytes.windows(2).any(|w| w == b"\n\n")
+                    || head_bytes.len() >= 8192
+                {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    if head_bytes.is_empty() {
+        return None;
+    }
+    let head_text = String::from_utf8_lossy(&head_bytes);
+    let header_block = head_text
+        .split("\r\n\r\n")
+        .next()
+        .unwrap_or_else(|| head_text.split("\n\n").next().unwrap_or(head_text.as_ref()));
+    let mut lines = header_block.lines();
+    let status_line = lines.next()?.trim();
+    let status = status_line.split_whitespace().nth(1)?.parse::<u16>().ok()?;
+    let location = lines.find_map(|line| {
+        let (name, val) = line.split_once(':')?;
+        if name.trim().eq_ignore_ascii_case("location") {
+            Some(val.trim().to_string())
+        } else {
+            None
+        }
+    });
+    Some((status, location))
+}
+
+fn validate_lan_host(host: &str) -> Result<&str, String> {
+    let clean = host.trim();
+    if clean.is_empty() {
+        return Err("Receiver host is empty".to_string());
+    }
+    if clean
+        .chars()
+        .any(|c| (c as u32) < 0x20 || c as u32 == 0x7F || c.is_ascii_whitespace() || c == '/' || c == '\\')
+    {
+        return Err("Invalid character in receiver host".to_string());
+    }
+    Ok(clean)
+}
+
+fn send_soap_action(host: &str, action: &str, body_inner: &str) -> Result<(u16, String), String> {
+    let clean_host = validate_lan_host(host)?;
+    let target = format!("{clean_host}:{UPNP_PORT}");
+    let addrs: Vec<SocketAddr> = target
+        .to_socket_addrs()
+        .map_err(|e| format!("UPnP address error: {e}"))?
+        .collect();
+    let addr = addrs
+        .first()
+        .copied()
+        .ok_or_else(|| "No UPnP IP address resolved".to_string())?;
+
+    let envelope = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n\
+         <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" \
+         s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
+         <s:Body><u:{action} xmlns:u=\"{AV_TRANSPORT_SVC}\">{body_inner}</u:{action}></s:Body></s:Envelope>"
+    );
+    let body_bytes = envelope.as_bytes();
+    let header = format!(
+        "POST {AV_TRANSPORT_PATH} HTTP/1.1\r\n\
+         Host: {clean_host}:{UPNP_PORT}\r\n\
+         Content-Type: text/xml; charset=\"utf-8\"\r\n\
+         Content-Length: {}\r\n\
+         SOAPAction: \"{AV_TRANSPORT_SVC}#{action}\"\r\n\
+         Connection: close\r\n\r\n",
+        body_bytes.len()
+    );
+
+    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| match e.kind() {
+        ErrorKind::ConnectionRefused => {
+            "UPnP port 8080 refused connection — verify receiver is powered on and on the same LAN."
+                .to_string()
+        }
+        ErrorKind::TimedOut => {
+            "UPnP port 8080 timed out — receiver did not respond.".to_string()
+        }
+        _ => format!("UPnP port 8080 connect: {e}"),
+    })?;
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_nodelay(true);
+
+    stream
+        .write_all(header.as_bytes())
+        .and_then(|_| stream.write_all(body_bytes))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("UPnP write: {e}"))?;
+
+    let mut raw = Vec::with_capacity(2048);
+    let mut buf = [0u8; 2048];
+    let mut timed_out = false;
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if raw.len() > MAX_SOAP_RESPONSE_BYTES {
+                    break;
+                }
+            }
+            Err(ref e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                timed_out = true;
+                break;
+            }
+            Err(e) => {
+                if raw.is_empty() {
+                    return Err(format!("UPnP read: {e}"));
+                }
+                break;
+            }
+        }
+    }
+
+    if raw.is_empty() {
+        return Err(if timed_out {
+            "UPnP port 8080 read timed out".to_string()
+        } else {
+            "Empty UPnP response on port 8080".to_string()
+        });
+    }
+
+    parse_soap_http_response(&raw)
+}
+
+fn parse_soap_http_response(raw: &[u8]) -> Result<(u16, String), String> {
+    let text = String::from_utf8_lossy(raw);
+    let (head, body) = if let Some(idx) = text.find("\r\n\r\n") {
+        (&text[..idx], &text[idx + 4..])
+    } else if let Some(idx) = text.find("\n\n") {
+        (&text[..idx], &text[idx + 2..])
+    } else {
+        (text.as_ref(), "")
+    };
+    let status_line = head.lines().next().unwrap_or_default().trim();
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+        .ok_or_else(|| format!("Invalid UPnP HTTP status: {status_line:?}"))?;
+    Ok((status, body.to_string()))
+}
+
+fn extract_soap_error(action: &str, code: u16, body: &str) -> String {
+    let err_desc = extract_xml_tag(body, "errorDescription");
+    let err_code = extract_xml_tag(body, "errorCode");
+    match (err_code, err_desc) {
+        (Some(c), Some(d)) => format!("UPnP {action} failed (HTTP {code}, code {c}: {d})"),
+        (None, Some(d)) => format!("UPnP {action} failed (HTTP {code}: {d})"),
+        (Some(c), None) => format!("UPnP {action} failed (HTTP {code}, code {c})"),
+        (None, None) => format!("UPnP {action} failed with HTTP {code}"),
+    }
+}
+
+fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)?;
+    let val = xml[start..start + end].trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+/// Pushes an `http://` web radio stream to the M-CR510 via UPnP `AVTransport` (`Stop` -> `SetAVTransportURI` -> `Play`).
+pub fn push_radio_stream<F: FnMut(HttpLogKind, String)>(
+    host: &str,
+    title: &str,
+    tags: &str,
+    stream_url: &str,
+    codec: &str,
+    mut on_log: F,
+) -> Result<String, String> {
+    let final_url = resolve_http_stream_url(stream_url)?;
+    let clean_title = if title.trim().is_empty() {
+        "Web Radio"
+    } else {
+        title.trim()
+    };
+    let album_tags: String = tags
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let album = if album_tags.is_empty() {
+        "Web Radio".to_string()
+    } else {
+        album_tags
+    };
+
+    let protocol_info = protocol_info_for_codec(codec);
+    let didl = build_didl_lite(clean_title, clean_title, &album, &final_url, protocol_info);
+
+    // Best-effort Stop first so previous playback state resets cleanly.
+    on_log(
+        HttpLogKind::Tx,
+        "UPnP POST :8080/AVTransport/ctrl (Stop)".to_string(),
+    );
+    match send_soap_action(host, "Stop", "<InstanceID>0</InstanceID>") {
+        Ok((code, _)) => on_log(
+            HttpLogKind::Rx,
+            format!("UPnP HTTP {code} /AVTransport/ctrl (Stop)"),
+        ),
+        Err(e) => on_log(HttpLogKind::Sys, format!("UPnP Stop note: {e}")),
+    }
+
+    on_log(
+        HttpLogKind::Tx,
+        format!("UPnP SetAVTransportURI -> {final_url}"),
+    );
+    let set_body = format!(
+        "<InstanceID>0</InstanceID><CurrentURI>{}</CurrentURI><CurrentURIMetaData>{}</CurrentURIMetaData>",
+        xml_escape(&final_url),
+        xml_escape(&didl),
+    );
+    match send_soap_action(host, "SetAVTransportURI", &set_body) {
+        Ok((200, _)) => {
+            on_log(
+                HttpLogKind::Rx,
+                "UPnP HTTP 200 SetAVTransportURI".to_string(),
+            );
+        }
+        Ok((code, body)) => {
+            let msg = extract_soap_error("SetAVTransportURI", code, &body);
+            on_log(HttpLogKind::Sys, msg.clone());
+            return Err(msg);
+        }
+        Err(e) => {
+            on_log(HttpLogKind::Sys, format!("UPnP SetAVTransportURI failed: {e}"));
+            return Err(e);
+        }
+    }
+
+    on_log(
+        HttpLogKind::Tx,
+        "UPnP POST :8080/AVTransport/ctrl (Play)".to_string(),
+    );
+    match send_soap_action(host, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>") {
+        Ok((200, _)) => {
+            on_log(
+                HttpLogKind::Rx,
+                format!("UPnP HTTP 200 Play — {clean_title}"),
+            );
+            Ok(final_url)
+        }
+        Ok((code, body)) => {
+            let msg = extract_soap_error("Play", code, &body);
+            on_log(HttpLogKind::Sys, msg.clone());
+            Err(msg)
+        }
+        Err(e) => {
+            on_log(HttpLogKind::Sys, format!("UPnP Play failed: {e}"));
+            Err(e)
+        }
+    }
+}
+
+/// Stops active UPnP `AVTransport` playback on port `8080`.
+pub fn stop_playback<F: FnMut(HttpLogKind, String)>(
+    host: &str,
+    mut on_log: F,
+) -> Result<(), String> {
+    on_log(
+        HttpLogKind::Tx,
+        "UPnP POST :8080/AVTransport/ctrl (Stop)".to_string(),
+    );
+    match send_soap_action(host, "Stop", "<InstanceID>0</InstanceID>") {
+        Ok((200, _)) => {
+            on_log(
+                HttpLogKind::Rx,
+                "UPnP HTTP 200 /AVTransport/ctrl (Stop)".to_string(),
+            );
+            Ok(())
+        }
+        Ok((code, body)) => {
+            let msg = extract_soap_error("Stop", code, &body);
+            on_log(HttpLogKind::Sys, msg.clone());
+            Err(msg)
+        }
+        Err(e) => {
+            on_log(HttpLogKind::Sys, format!("UPnP Stop failed: {e}"));
+            Err(e)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_xml_entities() {
+        assert_eq!(
+            xml_escape("Rock & 'Roll' <FM> \"101\""),
+            "Rock &amp; &apos;Roll&apos; &lt;FM&gt; &quot;101&quot;"
+        );
+    }
+
+    #[test]
+    fn maps_protocol_info_for_mcr510_codecs() {
+        assert_eq!(protocol_info_for_codec("MP3"), "http-get:*:audio/mpeg:*");
+        assert_eq!(protocol_info_for_codec("aac+"), "http-get:*:audio/mp4:*");
+        assert_eq!(protocol_info_for_codec("FLAC"), "http-get:*:audio/flac:*");
+        assert_eq!(protocol_info_for_codec("WAV"), "http-get:*:audio/wav:*");
+        assert_eq!(protocol_info_for_codec("WMA"), "http-get:*:audio/x-ms-wma:*");
+        assert_eq!(protocol_info_for_codec("unknown"), "http-get:*:audio/mpeg:*");
+    }
+
+    #[test]
+    fn builds_escaped_didl_lite_metadata() {
+        let didl = build_didl_lite(
+            "Jazz & Blues <Live>",
+            "Station 'A'",
+            "Jazz, Soul",
+            "http://example.com/stream?a=1&b=2",
+            protocol_info_for_codec("MP3"),
+        );
+        assert!(didl.contains("<dc:title>Jazz &amp; Blues &lt;Live&gt;</dc:title>"));
+        assert!(didl.contains("<upnp:artist>Station &apos;A&apos;</upnp:artist>"));
+        assert!(didl.contains("<res protocolInfo=\"http-get:*:audio/mpeg:*\">http://example.com/stream?a=1&amp;b=2</res>"));
+    }
+
+    #[test]
+    fn rejects_https_urls_with_clear_message() {
+        let err = resolve_http_stream_url("https://icecast.walmradio.com:8443/classic")
+            .expect_err("https must be rejected");
+        assert!(err.contains("HTTPS"));
+        assert!(err.contains("M-CR510"));
+    }
+
+    #[test]
+    fn resolves_relative_redirect_targets() {
+        assert_eq!(
+            resolve_redirect_target("http://radio.example.com:8000/live/stream", "/hd.mp3"),
+            "http://radio.example.com:8000/hd.mp3"
+        );
+        assert_eq!(
+            resolve_redirect_target("http://radio.example.com/dir/a.pls", "b.mp3"),
+            "http://radio.example.com/dir/b.mp3"
+        );
+        assert_eq!(
+            resolve_redirect_target("http://radio.example.com/stream", "https://cdn.example.com/live"),
+            "https://cdn.example.com/live"
+        );
+    }
+}

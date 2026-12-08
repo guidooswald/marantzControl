@@ -45,6 +45,8 @@ pub struct AppConfig {
     pub favorite_labels: BTreeMap<u8, String>,
     /// Customizable `SI...` input source wire codes for firmware alias differences.
     pub input_overrides: InputCodeMap,
+    /// User-bookmarked web radio stations saved from the in-app Radio Browser.
+    pub web_radio_bookmarks: Vec<crate::radio_browser::SavedWebStation>,
 }
 
 impl Default for AppConfig {
@@ -58,6 +60,7 @@ impl Default for AppConfig {
             osd_poll_secs: DEFAULT_OSD_POLL_SECS,
             favorite_labels: BTreeMap::new(),
             input_overrides: InputCodeMap::default(),
+            web_radio_bookmarks: Vec::new(),
         }
     }
 }

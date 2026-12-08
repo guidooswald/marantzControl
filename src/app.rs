@@ -20,6 +20,10 @@ use crate::protocol::{
     ReceiverState, SpeakerResponse, TimerSchedule, format_balance_command, format_bass_command,
     format_favorite_delete, format_favorite_store, format_sleep_command, format_treble_command,
 };
+use crate::radio_browser::{
+    CodecFilter, MinBitrateFilter, RadioSearchQuery, RadioSort, RadioStationGroup, SavedWebStation,
+    StreamVariant, report_station_click_async, search_stations_async,
+};
 use crate::telnet::{
     ClientAction, LogDirection, LogEntry, TelnetEvent, TelnetHandle, WindowActivity,
 };
@@ -29,11 +33,31 @@ use crate::widgets::{
     hw_swatch_button, hw_toggle_button, hw_toggle_button_resp, oled_display, rotary_volume_knob,
     section_heading, status_led, unipolar_fader,
 };
-use crate::{CONSOLE_DRAWER_HEIGHT, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT};
+use crate::{
+    CONSOLE_DRAWER_HEIGHT, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT,
+    RADIO_MIN_HEIGHT, RADIO_MIN_WIDTH, RADIO_WINDOW_HEIGHT, RADIO_WINDOW_WIDTH,
+};
 
 const GITHUB_REPO_URL: &str = "https://github.com/guidooswald/marantzControl";
 const TROUBLESHOOTING_URL: &str =
     "https://github.com/guidooswald/marantzControl/blob/main/TROUBLESHOOTING.md";
+const RADIO_BROWSER_URL: &str = "https://www.radio-browser.info/";
+
+const RADIO_COUNTRIES: &[(&str, &str)] = &[
+    ("", "All Countries"),
+    ("CH", "CH · Switzerland"),
+    ("DE", "DE · Germany"),
+    ("AT", "AT · Austria"),
+    ("GB", "GB · United Kingdom"),
+    ("US", "US · United States"),
+    ("FR", "FR · France"),
+    ("NL", "NL · Netherlands"),
+    ("IT", "IT · Italy"),
+    ("ES", "ES · Spain"),
+    ("CA", "CA · Canada"),
+    ("AU", "AU · Australia"),
+    ("JP", "JP · Japan"),
+];
 
 /// Primary tabs displayed across the top of the Right Workspace panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +127,21 @@ pub struct MarantzApp {
     fav_editing_slot: Option<u8>,
     fav_label_draft: String,
 
+    // Web Radio Browser secondary window state
+    show_radio_browser: bool,
+    radio_screenshot_embedded: bool,
+    radio_query: RadioSearchQuery,
+    radio_results: Vec<RadioStationGroup>,
+    radio_loading: bool,
+    radio_loaded_once: bool,
+    radio_error: Option<String>,
+    radio_search_rx: Option<Receiver<Result<Vec<RadioStationGroup>, String>>>,
+    radio_selected_id: Option<String>,
+    radio_selected_variant: usize,
+    radio_show_saved_only: bool,
+    radio_playing_url: Option<String>,
+    radio_status_msg: Option<(String, bool)>,
+
     // Display & Timers view state
     custom_sleep_mins: u16,
     once_draft: TimerSchedule,
@@ -161,6 +200,8 @@ impl MarantzApp {
             .unwrap_or(WorkspaceTab::SourcesBrowse);
         let console_open = tab_flag == Some("console");
         let show_setup = tab_flag == Some("setup");
+        let show_radio_browser = tab_flag == Some("radio");
+        let radio_screenshot_embedded = show_radio_browser && opts.screenshot_path.is_some();
 
         Self {
             config,
@@ -184,6 +225,19 @@ impl MarantzApp {
             fav_show_all: false,
             fav_editing_slot: None,
             fav_label_draft: String::new(),
+            show_radio_browser,
+            radio_screenshot_embedded,
+            radio_query: RadioSearchQuery::default(),
+            radio_results: Vec::new(),
+            radio_loading: false,
+            radio_loaded_once: false,
+            radio_error: None,
+            radio_search_rx: None,
+            radio_selected_id: None,
+            radio_selected_variant: 0,
+            radio_show_saved_only: false,
+            radio_playing_url: None,
+            radio_status_msg: None,
             custom_sleep_mins: 30,
             once_draft: TimerSchedule::default(),
             every_draft: TimerSchedule::default(),
@@ -235,6 +289,14 @@ impl MarantzApp {
                     }
                     self.logs.push_back(entry);
                 }
+                TelnetEvent::WebRadioStatus {
+                    playing_url,
+                    message,
+                    is_error,
+                } => {
+                    self.radio_playing_url = playing_url;
+                    self.radio_status_msg = Some((message, is_error));
+                }
             }
         }
 
@@ -245,6 +307,96 @@ impl MarantzApp {
             self.scanning_lan = false;
             self.discovery_rx = None;
         }
+
+        if let Some(rx) = &self.radio_search_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            self.radio_loading = false;
+            self.radio_search_rx = None;
+            match res {
+                Ok(groups) => {
+                    self.radio_error = None;
+                    if let Some(first) = groups.first() {
+                        let keep_existing = self
+                            .radio_selected_id
+                            .as_ref()
+                            .is_some_and(|id| groups.iter().any(|g| &g.id == id));
+                        if !keep_existing {
+                            self.radio_selected_id = Some(first.id.clone());
+                        }
+                    } else {
+                        self.radio_selected_id = None;
+                    }
+                    // Always reset quality selection to index 0 (best quality).
+                    self.radio_selected_variant = 0;
+                    self.radio_results = groups;
+                }
+                Err(e) => {
+                    self.radio_error = Some(e);
+                }
+            }
+        }
+    }
+
+    fn open_radio_browser(&mut self, ctx: &egui::Context) {
+        self.show_radio_browser = true;
+        if !self.radio_loaded_once && !self.radio_loading {
+            self.start_radio_search(ctx);
+        }
+    }
+
+    fn start_radio_search(&mut self, ctx: &egui::Context) {
+        self.radio_show_saved_only = false;
+        self.radio_loading = true;
+        self.radio_loaded_once = true;
+        self.radio_error = None;
+        self.radio_search_rx = Some(search_stations_async(
+            ctx.clone(),
+            self.radio_query.clone(),
+            self.demo_mode,
+        ));
+    }
+
+    fn play_station_variant(&mut self, group: &RadioStationGroup, variant_idx: usize) {
+        if group.variants.is_empty() {
+            return;
+        }
+        let idx = variant_idx.min(group.variants.len() - 1);
+        let variant = &group.variants[idx];
+        self.radio_status_msg = Some((
+            format!("Starting {} ({})...", group.name, variant.quality_label()),
+            false,
+        ));
+        if !self.demo_mode {
+            report_station_click_async(variant.stationuuid.clone());
+        }
+        self.telnet.send(ClientAction::PlayWebRadio {
+            name: group.name.clone(),
+            url: variant.url.clone(),
+            codec: variant.codec.clone(),
+            bitrate: variant.bitrate,
+            tags: group.joined_tags(),
+        });
+    }
+
+    fn is_url_bookmarked(&self, url: &str) -> bool {
+        self.config.web_radio_bookmarks.iter().any(|b| b.url == url)
+    }
+
+    fn toggle_web_bookmark(&mut self, group: &RadioStationGroup, variant: &StreamVariant) {
+        if let Some(pos) = self
+            .config
+            .web_radio_bookmarks
+            .iter()
+            .position(|b| b.url == variant.url)
+        {
+            self.config.web_radio_bookmarks.remove(pos);
+        } else {
+            self.config
+                .web_radio_bookmarks
+                .push(SavedWebStation::from_group(group, variant));
+        }
+        self.config.save();
     }
 
     fn send_cmd(&self, cmd: impl Into<String>) {
@@ -908,23 +1060,40 @@ impl MarantzApp {
                 });
 
                 ui.add_space(3.0);
-                if hw_button(
-                    ui,
-                    &self.palette,
-                    "FAV CALL — RECALL PRESETS",
-                    0.0,
-                    24.0,
-                    false,
-                    true,
-                )
-                .on_hover_text("Open Internet Radio & Favorite presets (FV ?)")
-                .clicked()
-                {
-                    self.active_tab = WorkspaceTab::Favorites;
-                    if self.connected {
-                        self.send_cmd("FV ?");
+                ui.columns(2, |b| {
+                    if hw_button(
+                        &mut b[0],
+                        &self.palette,
+                        "FAV CALL",
+                        0.0,
+                        24.0,
+                        false,
+                        true,
+                    )
+                    .on_hover_text("Open hardware Favorite presets (FV ?)")
+                    .clicked()
+                    {
+                        self.active_tab = WorkspaceTab::Favorites;
+                        if self.connected {
+                            self.send_cmd("FV ?");
+                        }
                     }
-                }
+                    if hw_button(
+                        &mut b[1],
+                        &self.palette,
+                        "WEB RADIO",
+                        0.0,
+                        24.0,
+                        self.show_radio_browser,
+                        true,
+                    )
+                    .on_hover_text("Open Internet Radio Browser window (Radio Browser)")
+                    .clicked()
+                    {
+                        let ctx = b[1].ctx().clone();
+                        self.open_radio_browser(&ctx);
+                    }
+                });
             });
         });
     }
@@ -1101,17 +1270,17 @@ impl MarantzApp {
         );
         ui.add_space(4.0);
 
-        ui.columns(4, |cols| {
+        ui.columns(5, |cols| {
             if hw_button(
                 &mut cols[0],
                 &self.palette,
-                "Refresh (FV ?)",
+                "Refresh",
                 0.0,
                 28.0,
                 false,
                 self.connected,
             )
-            .on_hover_text("Load saved preset names from the M-CR510")
+            .on_hover_text("Load saved preset names from the M-CR510 (FV ?)")
             .clicked()
             {
                 self.send_cmd("FV ?");
@@ -1131,20 +1300,23 @@ impl MarantzApp {
                 self.send_cmd("FV MEM");
                 self.send_cmd("FV ?");
             }
-            if hw_toggle_button(
+            if hw_toggle_button_resp(
                 &mut cols[2],
                 &self.palette,
                 if self.fav_save_mode {
-                    "Mode: Store"
+                    "Store"
                 } else {
-                    "Mode: Recall"
+                    "Recall"
                 },
                 self.fav_save_mode,
                 self.palette.accent_amber,
                 0.0,
                 28.0,
                 true,
-            ) {
+            )
+            .on_hover_text("Toggle preset click mode: Recall (play) vs Store (overwrite)")
+            .clicked()
+            {
                 self.fav_save_mode = !self.fav_save_mode;
             }
             if hw_button(
@@ -1153,16 +1325,32 @@ impl MarantzApp {
                 if self.fav_show_all {
                     "Show Filled"
                 } else {
-                    "Show All 01–50"
+                    "Show All"
                 },
                 0.0,
                 28.0,
                 self.fav_show_all,
                 true,
             )
+            .on_hover_text("Toggle between populated slots and all 01–50 slots")
             .clicked()
             {
                 self.fav_show_all = !self.fav_show_all;
+            }
+            if hw_button(
+                &mut cols[4],
+                &self.palette,
+                "Web Radio",
+                0.0,
+                28.0,
+                self.show_radio_browser,
+                true,
+            )
+            .on_hover_text("Browse thousands of free Internet Radio stations and stream to your M-CR510")
+            .clicked()
+            {
+                let ctx = cols[4].ctx().clone();
+                self.open_radio_browser(&ctx);
             }
         });
 
@@ -2255,6 +2443,744 @@ impl MarantzApp {
             });
         self.show_discovery = open;
     }
+
+    /// Renders the larger standalone Web Radio Browser window (`960 x 620`).
+    fn render_radio_browser_window(&mut self, ctx: &egui::Context) {
+        if !self.show_radio_browser || self.radio_screenshot_embedded {
+            return;
+        }
+        let vp_id = egui::ViewportId::from_hash_of("radio_browser_window");
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Web Radio Browser — Marantz M-CR510 Control")
+            .with_icon(std::sync::Arc::new(crate::win_chrome::app_icon_data()))
+            .with_inner_size([RADIO_WINDOW_WIDTH, RADIO_WINDOW_HEIGHT])
+            .with_min_inner_size([RADIO_MIN_WIDTH, RADIO_MIN_HEIGHT]);
+
+        ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
+            if vp_ctx.input(|i| i.viewport().close_requested()) {
+                self.show_radio_browser = false;
+                return;
+            }
+            self.palette.apply_to_ctx(vp_ctx);
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(self.palette.chassis_bg)
+                        .inner_margin(Margin::same(10)),
+                )
+                .show(vp_ctx, |ui| {
+                    self.render_radio_browser_contents(ui);
+                });
+        });
+    }
+
+    /// Renders search controls, station list, metadata description, best-first quality selector, and playback controls.
+    fn render_radio_browser_contents(&mut self, ui: &mut egui::Ui) {
+        let mut trigger_search = false;
+        let mut clear_to_popular = false;
+
+        // 1. Top Search & Filter Toolbar
+        self.palette.panel_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Station:")
+                        .size(11.0)
+                        .color(self.palette.text_secondary),
+                );
+                let name_resp = ui.add_sized(
+                    [165.0, 24.0],
+                    egui::TextEdit::singleline(&mut self.radio_query.name)
+                        .hint_text("Name (e.g. Jazz, BBC)"),
+                );
+                if name_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    trigger_search = true;
+                }
+
+                ui.label(
+                    RichText::new("Tag:")
+                        .size(11.0)
+                        .color(self.palette.text_secondary),
+                );
+                let tag_resp = ui.add_sized(
+                    [110.0, 24.0],
+                    egui::TextEdit::singleline(&mut self.radio_query.tag)
+                        .hint_text("Genre / tag"),
+                );
+                if tag_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    trigger_search = true;
+                }
+
+                let cur_country = RADIO_COUNTRIES
+                    .iter()
+                    .find(|(cc, _)| *cc == self.radio_query.countrycode)
+                    .map(|(_, label)| *label)
+                    .unwrap_or("Country");
+                let prev_country = self.radio_query.countrycode.clone();
+                egui::ComboBox::from_id_salt("radio_country_combo")
+                    .width(126.0)
+                    .selected_text(RichText::new(cur_country).size(11.0))
+                    .show_ui(ui, |ui| {
+                        for &(code, label) in RADIO_COUNTRIES {
+                            ui.selectable_value(
+                                &mut self.radio_query.countrycode,
+                                code.to_string(),
+                                label,
+                            );
+                        }
+                    });
+                if self.radio_query.countrycode != prev_country {
+                    trigger_search = true;
+                }
+
+                if hw_button(ui, &self.palette, "Search", 68.0, 24.0, true, !self.radio_loading)
+                    .clicked()
+                {
+                    trigger_search = true;
+                }
+                if hw_button(ui, &self.palette, "Popular", 66.0, 24.0, false, !self.radio_loading)
+                    .on_hover_text("Reset filters and load top popular compatible stations")
+                    .clicked()
+                {
+                    clear_to_popular = true;
+                }
+
+                let saved_lbl = format!("★ Saved ({})", self.config.web_radio_bookmarks.len());
+                if hw_button(
+                    ui,
+                    &self.palette,
+                    &saved_lbl,
+                    90.0,
+                    24.0,
+                    self.radio_show_saved_only,
+                    true,
+                )
+                .on_hover_text("Show locally bookmarked web radio stations")
+                .clicked()
+                {
+                    self.radio_show_saved_only = !self.radio_show_saved_only;
+                    self.radio_selected_variant = 0;
+                }
+            });
+
+            ui.add_space(5.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Min:")
+                        .size(11.0)
+                        .color(self.palette.text_secondary),
+                );
+                for &min_q in MinBitrateFilter::all() {
+                    let active = self.radio_query.min_bitrate == min_q;
+                    if hw_button(ui, &self.palette, min_q.label(), 42.0, 22.0, active, true)
+                        .clicked()
+                    {
+                        self.radio_query.min_bitrate = min_q;
+                        if min_q == MinBitrateFilter::Lossless {
+                            self.radio_query.codec = CodecFilter::Flac;
+                        }
+                        trigger_search = true;
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Codec:")
+                        .size(11.0)
+                        .color(self.palette.text_secondary),
+                );
+                for &codec in CodecFilter::all() {
+                    let active = self.radio_query.codec == codec;
+                    if hw_button(ui, &self.palette, codec.label(), 40.0, 22.0, active, true)
+                        .clicked()
+                    {
+                        self.radio_query.codec = codec;
+                        trigger_search = true;
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Sort:")
+                        .size(11.0)
+                        .color(self.palette.text_secondary),
+                );
+                let prev_sort = self.radio_query.sort;
+                egui::ComboBox::from_id_salt("radio_sort_combo")
+                    .width(98.0)
+                    .selected_text(RichText::new(self.radio_query.sort.label()).size(11.0))
+                    .show_ui(ui, |ui| {
+                        for &sort in RadioSort::all() {
+                            ui.selectable_value(&mut self.radio_query.sort, sort, sort.label());
+                        }
+                    });
+                if self.radio_query.sort != prev_sort {
+                    trigger_search = true;
+                }
+
+                let prev_http = self.radio_query.http_only;
+                ui.checkbox(&mut self.radio_query.http_only, "M-CR510 HTTP only")
+                    .on_hover_text(
+                        "Hide HTTPS/HLS/unsupported codecs that the 2013 M-CR510 cannot decode directly",
+                    );
+                if self.radio_query.http_only != prev_http {
+                    trigger_search = true;
+                }
+            });
+        });
+
+        if clear_to_popular {
+            self.radio_query.name.clear();
+            self.radio_query.tag.clear();
+            self.radio_query.countrycode.clear();
+            self.radio_query.codec = CodecFilter::All;
+            self.radio_query.min_bitrate = MinBitrateFilter::Any;
+            self.radio_query.sort = RadioSort::Popular;
+            self.start_radio_search(ui.ctx());
+        } else if trigger_search {
+            self.start_radio_search(ui.ctx());
+        }
+
+        ui.add_space(8.0);
+
+        // Build active view list (either Radio Browser results or local Saved Bookmarks)
+        let active_list: Vec<RadioStationGroup> = if self.radio_show_saved_only {
+            self.config
+                .web_radio_bookmarks
+                .iter()
+                .enumerate()
+                .map(|(idx, s)| s.to_group(idx))
+                .collect()
+        } else {
+            self.radio_results.clone()
+        };
+
+        // Ensure a valid selection exists if list is non-empty
+        if !active_list.is_empty()
+            && !self
+                .radio_selected_id
+                .as_ref()
+                .is_some_and(|id| active_list.iter().any(|g| &g.id == id))
+        {
+            self.radio_selected_id = Some(active_list[0].id.clone());
+            self.radio_selected_variant = 0;
+        }
+
+        // 2. Main Split Content Area (Left Station List | Right Station Detail & Stream Controls)
+        let body_h = (ui.available_height() - 28.0).max(200.0);
+        let total_w = ui.available_width();
+        let left_w = (total_w * 0.54).max(340.0);
+        let right_w = (total_w - left_w - 8.0).max(260.0);
+
+        let mut clicked_play: Option<(RadioStationGroup, usize)> = None;
+        let mut clicked_bookmark: Option<(RadioStationGroup, StreamVariant)> = None;
+        let mut clicked_stop = false;
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(total_w, body_h),
+            Layout::left_to_right(Align::Min),
+            |ui| {
+                // Left Pane: Filterable Station List
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, body_h),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        self.palette.panel_frame().show(ui, |ui| {
+                            ui.set_min_height((body_h - 16.0).max(160.0));
+                            ui.horizontal(|ui| {
+                                let title = if self.radio_show_saved_only {
+                                    format!("SAVED BOOKMARKS ({})", active_list.len())
+                                } else {
+                                    format!("STATIONS ({})", active_list.len())
+                                };
+                                section_heading(ui, &self.palette, &title);
+                                if self.radio_loading {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new("Searching…")
+                                                .size(10.5)
+                                                .color(self.palette.accent_amber),
+                                        );
+                                        ui.spinner();
+                                    });
+                                }
+                            });
+                            if let Some(err) = &self.radio_error
+                                && !self.radio_show_saved_only
+                            {
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(err)
+                                        .size(10.5)
+                                        .color(self.palette.led_red),
+                                );
+                            }
+                            ui.add_space(4.0);
+
+                            egui::ScrollArea::vertical()
+                                .id_salt("radio_station_list")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    if active_list.is_empty() && !self.radio_loading {
+                                        ui.add_space(16.0);
+                                        let empty_msg = if self.radio_show_saved_only {
+                                            "No saved web radio bookmarks yet. Select a station and click '★ Save'."
+                                        } else {
+                                            "No matching stations found. Try broadening your name, tag, or quality filters."
+                                        };
+                                        ui.label(
+                                            RichText::new(empty_msg)
+                                                .size(11.5)
+                                                .color(self.palette.text_secondary),
+                                        );
+                                        return;
+                                    }
+
+                                    for group in &active_list {
+                                        let is_selected =
+                                            self.radio_selected_id.as_deref() == Some(group.id.as_str());
+                                        let is_playing = self.radio_playing_url.as_ref().is_some_and(|u| {
+                                            group.variants.iter().any(|v| &v.url == u)
+                                        });
+                                        let best = group.best_variant();
+                                        let badge = best.short_badge();
+                                        let multi_suffix = if group.variants.len() > 1 {
+                                            format!(" (+{})", group.variants.len() - 1)
+                                        } else {
+                                            String::new()
+                                        };
+
+                                        let row_h = 42.0_f32;
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            Vec2::new(ui.available_width(), row_h),
+                                            egui::Sense::click(),
+                                        );
+                                        let p = ui.painter_at(rect);
+
+                                        let fill = if is_selected {
+                                            self.palette.accent_brass.gamma_multiply(0.18)
+                                        } else if resp.hovered() {
+                                            self.palette.control_hover
+                                        } else {
+                                            self.palette.control_face
+                                        };
+                                        let border = if is_selected {
+                                            self.palette.accent_brass
+                                        } else {
+                                            self.palette.border_subtle
+                                        };
+                                        p.rect(
+                                            rect,
+                                            CornerRadius::same(3),
+                                            fill,
+                                            Stroke::new(1.0_f32, border),
+                                            StrokeKind::Inside,
+                                        );
+
+                                        // Top line: LED (optional) + station name + best quality badge
+                                        let mut text_left = rect.left() + 8.0;
+                                        if is_playing {
+                                            status_led(
+                                                &p,
+                                                egui::Pos2::new(text_left + 4.0, rect.top() + 13.0),
+                                                3.5,
+                                                self.palette.led_green,
+                                                true,
+                                            );
+                                            text_left += 13.0;
+                                        }
+
+                                        let badge_text = format!("{badge}{multi_suffix}");
+                                        let badge_font = FontId::monospace(10.0);
+                                        let badge_galley = p.layout_no_wrap(
+                                            badge_text.clone(),
+                                            badge_font.clone(),
+                                            self.palette.accent_brass,
+                                        );
+                                        let badge_w = badge_galley.size().x + 12.0;
+                                        let badge_rect = egui::Rect::from_min_max(
+                                            egui::Pos2::new(rect.right() - badge_w - 6.0, rect.top() + 5.0),
+                                            egui::Pos2::new(rect.right() - 6.0, rect.top() + 21.0),
+                                        );
+                                        p.rect(
+                                            badge_rect,
+                                            CornerRadius::same(2),
+                                            self.palette.inset_well,
+                                            Stroke::new(1.0_f32, self.palette.border_hairline),
+                                            StrokeKind::Inside,
+                                        );
+                                        p.text(
+                                            badge_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            badge_text,
+                                            badge_font,
+                                            if best.is_mcr510_compatible() {
+                                                self.palette.accent_brass
+                                            } else {
+                                                self.palette.accent_amber
+                                            },
+                                        );
+
+                                        let name_font = FontId::proportional(12.0);
+                                        let max_name_w = (badge_rect.left() - text_left - 8.0).max(40.0);
+                                        let fitted_name =
+                                            fit_text_to_width(&p, &group.name, &name_font, max_name_w);
+                                        p.text(
+                                            egui::Pos2::new(text_left, rect.top() + 13.0),
+                                            egui::Align2::LEFT_CENTER,
+                                            fitted_name,
+                                            name_font,
+                                            self.palette.text_primary,
+                                        );
+
+                                        // Bottom line: Country · Tags · Votes
+                                        let mut sub_parts: Vec<String> = Vec::new();
+                                        if !group.country.is_empty() {
+                                            sub_parts.push(group.country.clone());
+                                        } else if !group.countrycode.is_empty() {
+                                            sub_parts.push(group.countrycode.clone());
+                                        }
+                                        if !group.tags.is_empty() {
+                                            sub_parts.push(group.tags.iter().take(3).cloned().collect::<Vec<_>>().join(", "));
+                                        }
+                                        if group.total_votes > 0 {
+                                            sub_parts.push(format!("{} votes", group.total_votes));
+                                        }
+                                        let sub_text = if sub_parts.is_empty() {
+                                            best.url.clone()
+                                        } else {
+                                            sub_parts.join(" · ")
+                                        };
+                                        let sub_font = FontId::proportional(10.0);
+                                        let fitted_sub = fit_text_to_width(
+                                            &p,
+                                            &sub_text,
+                                            &sub_font,
+                                            rect.width() - 16.0,
+                                        );
+                                        p.text(
+                                            egui::Pos2::new(rect.left() + 8.0, rect.top() + 31.0),
+                                            egui::Align2::LEFT_CENTER,
+                                            fitted_sub,
+                                            sub_font,
+                                            self.palette.text_muted,
+                                        );
+
+                                        if resp.clicked() {
+                                            self.radio_selected_id = Some(group.id.clone());
+                                            // Always reset to index 0 (best available quality) when picking a station.
+                                            self.radio_selected_variant = 0;
+                                        }
+                                        if resp.double_clicked() && (self.connected || self.demo_mode) {
+                                            self.radio_selected_id = Some(group.id.clone());
+                                            self.radio_selected_variant = 0;
+                                            clicked_play = Some((group.clone(), 0));
+                                        }
+                                        ui.add_space(3.0);
+                                    }
+                                });
+                        });
+                    },
+                );
+
+                ui.add_space(8.0);
+
+                // Right Pane: Station Description, Quality Selector (Best Default), Start Stream Button
+                ui.allocate_ui_with_layout(
+                    Vec2::new(right_w, body_h),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        self.palette.panel_frame().show(ui, |ui| {
+                            ui.set_min_height((body_h - 16.0).max(160.0));
+                            let selected_group = self
+                                .radio_selected_id
+                                .as_deref()
+                                .and_then(|id| active_list.iter().find(|g| g.id == id))
+                                .cloned();
+
+                            let Some(group) = selected_group else {
+                                section_heading(ui, &self.palette, "STATION DETAILS");
+                                ui.add_space(16.0);
+                                ui.label(
+                                    RichText::new("Select a radio station from the list on the left to view its description, pick stream quality, and start streaming on your M-CR510.")
+                                        .size(11.5)
+                                        .color(self.palette.text_secondary),
+                                );
+                                return;
+                            };
+
+                            let var_idx = self
+                                .radio_selected_variant
+                                .min(group.variants.len().saturating_sub(1));
+                            let active_var = group.variants[var_idx].clone();
+                            let is_saved = self.is_url_bookmarked(&active_var.url);
+
+                            egui::ScrollArea::vertical()
+                                .id_salt("radio_station_detail")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.set_max_width((ui.available_width() - 96.0).max(120.0));
+                                            ui.label(
+                                                RichText::new(&group.name)
+                                                    .size(15.5)
+                                                    .strong()
+                                                    .color(self.palette.text_primary),
+                                            );
+                                        });
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let star_lbl = if is_saved { "★ Saved" } else { "☆ Save" };
+                                            if hw_button(
+                                                ui,
+                                                &self.palette,
+                                                star_lbl,
+                                                80.0,
+                                                24.0,
+                                                is_saved,
+                                                true,
+                                            )
+                                            .on_hover_text("Bookmark this station locally for quick access")
+                                            .clicked()
+                                            {
+                                                clicked_bookmark = Some((group.clone(), active_var.clone()));
+                                            }
+                                        });
+                                    });
+
+                                    ui.add_space(6.0);
+                                    self.palette.well_frame().show(ui, |ui| {
+                                        section_heading(ui, &self.palette, "STATION DESCRIPTION");
+                                        ui.add_space(3.0);
+
+                                        let mut has_meta = false;
+                                        egui::Grid::new("radio_detail_meta")
+                                            .num_columns(2)
+                                            .spacing([10.0, 3.0])
+                                            .show(ui, |ui| {
+                                                let location = match (group.country.is_empty(), group.state.is_empty()) {
+                                                    (false, false) => format!("{} ({})", group.country, group.state),
+                                                    (false, true) => group.country.clone(),
+                                                    (true, false) => group.state.clone(),
+                                                    (true, true) => group.countrycode.clone(),
+                                                };
+                                                if !location.is_empty() {
+                                                    has_meta = true;
+                                                    ui.label(RichText::new("Location:").size(10.5).color(self.palette.text_muted));
+                                                    ui.label(RichText::new(location).size(10.5));
+                                                    ui.end_row();
+                                                }
+                                                if !group.language.is_empty() {
+                                                    has_meta = true;
+                                                    ui.label(RichText::new("Language:").size(10.5).color(self.palette.text_muted));
+                                                    ui.label(RichText::new(&group.language).size(10.5));
+                                                    ui.end_row();
+                                                }
+                                                if !group.tags.is_empty() {
+                                                    has_meta = true;
+                                                    ui.label(RichText::new("Genres:").size(10.5).color(self.palette.text_muted));
+                                                    ui.label(RichText::new(group.joined_tags()).size(10.5).color(self.palette.text_secondary));
+                                                    ui.end_row();
+                                                }
+                                                if group.total_clicks > 0 || group.total_votes > 0 {
+                                                    has_meta = true;
+                                                    ui.label(RichText::new("Directory:").size(10.5).color(self.palette.text_muted));
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{} plays · {} votes",
+                                                            group.total_clicks, group.total_votes
+                                                        ))
+                                                        .size(10.5)
+                                                        .color(self.palette.text_secondary),
+                                                    );
+                                                    ui.end_row();
+                                                }
+                                                if !group.homepage.is_empty() {
+                                                    has_meta = true;
+                                                    ui.label(RichText::new("Website:").size(10.5).color(self.palette.text_muted));
+                                                    if group.homepage.starts_with("https://") {
+                                                        if ui
+                                                            .link(
+                                                                RichText::new(format!("{} ↗", group.homepage))
+                                                                    .size(10.5)
+                                                                    .color(self.palette.accent_brass),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            crate::win_chrome::open_https_url(&group.homepage);
+                                                        }
+                                                    } else {
+                                                        ui.label(
+                                                            RichText::new(&group.homepage)
+                                                                .size(10.5)
+                                                                .color(self.palette.text_muted),
+                                                        );
+                                                    }
+                                                    ui.end_row();
+                                                }
+                                            });
+                                        if !has_meta {
+                                            ui.label(
+                                                RichText::new("No additional directory metadata provided for this stream.")
+                                                    .size(10.5)
+                                                    .color(self.palette.text_muted),
+                                            );
+                                        }
+                                    });
+
+                                    ui.add_space(8.0);
+                                    section_heading(
+                                        ui,
+                                        &self.palette,
+                                        "STREAM QUALITY (BEST SELECTED BY DEFAULT)",
+                                    );
+                                    ui.add_space(4.0);
+
+                                    for (idx, variant) in group.variants.iter().enumerate() {
+                                        let is_var_selected = idx == var_idx;
+                                        let is_best = idx == 0 && variant.is_mcr510_compatible();
+                                        let row_lbl = if is_best {
+                                            format!("● {}   [BEST]", variant.quality_label())
+                                        } else {
+                                            variant.quality_label()
+                                        };
+                                        let compat_suffix = if !variant.is_http {
+                                            "HTTPS (unsupported)"
+                                        } else if variant.is_hls {
+                                            "HLS (unsupported)"
+                                        } else if !crate::radio_browser::is_compatible_codec(&variant.codec) {
+                                            "Codec unsupported"
+                                        } else {
+                                            "HTTP Ready"
+                                        };
+
+                                        let full_caption = format!("{row_lbl}  ·  {compat_suffix}");
+                                        let resp = hw_button_mono(
+                                            ui,
+                                            &self.palette,
+                                            &full_caption,
+                                            0.0,
+                                            26.0,
+                                            is_var_selected,
+                                            true,
+                                        )
+                                        .on_hover_text(&variant.url);
+                                        if resp.clicked() {
+                                            self.radio_selected_variant = idx;
+                                        }
+                                        ui.add_space(3.0);
+                                    }
+
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new(format!("Stream URL: {}", active_var.url))
+                                            .monospace()
+                                            .size(9.5)
+                                            .color(self.palette.text_muted),
+                                    )
+                                    .on_hover_text(&active_var.url);
+
+                                    ui.add_space(8.0);
+                                    let can_control = self.connected || self.demo_mode;
+                                    let can_play = can_control && active_var.is_mcr510_compatible();
+                                    ui.horizontal(|ui| {
+                                        if hw_button(
+                                            ui,
+                                            &self.palette,
+                                            "▶  Start Stream on M-CR510",
+                                            205.0,
+                                            32.0,
+                                            true,
+                                            can_play,
+                                        )
+                                        .clicked()
+                                        {
+                                            clicked_play = Some((group.clone(), var_idx));
+                                        }
+
+                                        if hw_button(
+                                            ui,
+                                            &self.palette,
+                                            "■  Stop",
+                                            78.0,
+                                            32.0,
+                                            false,
+                                            can_control,
+                                        )
+                                        .clicked()
+                                        {
+                                            clicked_stop = true;
+                                        }
+                                    });
+
+                                    ui.add_space(6.0);
+                                    if !can_control {
+                                        ui.label(
+                                            RichText::new("Connect to your M-CR510 in the main window (or enable Demo Mode in Setup) to start streaming.")
+                                                .size(10.5)
+                                                .color(self.palette.accent_amber),
+                                        );
+                                    } else if !active_var.is_mcr510_compatible() {
+                                        ui.label(
+                                            RichText::new("This feed uses HTTPS, HLS, or an unsupported codec. Choose an HTTP MP3/AAC/FLAC quality or station.")
+                                                .size(10.5)
+                                                .color(self.palette.led_red),
+                                        );
+                                    }
+
+                                    if let Some((msg, is_err)) = &self.radio_status_msg {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(msg).size(11.0).color(if *is_err {
+                                                self.palette.led_red
+                                            } else {
+                                                self.palette.led_green
+                                            }),
+                                        );
+                                    }
+                                });
+                        });
+                    },
+                );
+            },
+        );
+
+        if let Some((group, v_idx)) = clicked_play {
+            self.play_station_variant(&group, v_idx);
+        }
+        if let Some((group, variant)) = clicked_bookmark {
+            self.toggle_web_bookmark(&group, &variant);
+        }
+        if clicked_stop {
+            self.telnet.send(ClientAction::StopWebRadio);
+        }
+
+        // 3. Footer Bar (Free Source Attribution + Receiver Link Status)
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui
+                .link(
+                    RichText::new("Free directory by Radio Browser (radio-browser.info) ↗")
+                        .size(10.5)
+                        .color(self.palette.accent_brass),
+                )
+                .on_hover_text(RADIO_BROWSER_URL)
+                .clicked()
+            {
+                crate::win_chrome::open_https_url(RADIO_BROWSER_URL);
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (status_txt, status_col) = if self.demo_mode {
+                    ("Demo Mode (Simulated Playback)", self.palette.accent_amber)
+                } else if self.connected {
+                    ("Receiver Connected (UPnP Ready)", self.palette.led_green)
+                } else {
+                    ("Receiver Disconnected", self.palette.text_muted)
+                };
+                ui.label(RichText::new(status_txt).size(10.5).color(status_col));
+            });
+        });
+    }
 }
 
 impl eframe::App for MarantzApp {
@@ -2282,6 +3208,10 @@ impl eframe::App for MarantzApp {
         self.poll_backend();
         self.handle_shortcuts(ctx);
 
+        if self.show_radio_browser && !self.radio_loaded_once && !self.radio_loading {
+            self.start_radio_search(ctx);
+        }
+
         if let Some(path) = self.screenshot_path.clone() {
             let captured = ctx.input(|i| {
                 i.events.iter().find_map(|ev| {
@@ -2306,9 +3236,23 @@ impl eframe::App for MarantzApp {
             ctx.request_repaint();
         }
 
+        if self.radio_screenshot_embedded {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(self.palette.chassis_bg)
+                        .inner_margin(Margin::same(10)),
+                )
+                .show(ctx, |ui| {
+                    self.render_radio_browser_contents(ui);
+                });
+            return;
+        }
+
         self.render_console_drawer(ctx);
         self.render_setup_window(ctx);
         self.render_discovery_window(ctx);
+        self.render_radio_browser_window(ctx);
 
         egui::CentralPanel::default()
             .frame(

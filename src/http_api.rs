@@ -386,6 +386,34 @@ pub fn parse_app_command_net_audio_xml(xml: &str) -> HttpOsdResult {
         }
     }
 
+    if out.lines[1..=7].iter().all(|l| l.text.is_empty()) {
+        if let Some(track) = extract_text_by_id(xml, "track")
+            && !track.is_empty()
+        {
+            out.lines[1] = NseLine {
+                text: track,
+                is_cursor: true,
+                is_playable: true,
+                ..Default::default()
+            };
+        }
+        if let Some(artist) = extract_text_by_id(xml, "artist")
+            && !artist.is_empty()
+        {
+            out.lines[2].text = artist;
+        }
+        if let Some(album) = extract_text_by_id(xml, "album")
+            && !album.is_empty()
+        {
+            out.lines[3].text = album;
+        }
+        if let Some(bitrate) = extract_text_by_id(xml, "bitrate")
+            && !bitrate.is_empty()
+        {
+            out.lines[4].text = bitrate;
+        }
+    }
+
     if out.lines[8].text.is_empty() && cmd_type == "browse" {
         let pos = extract_simple_tag(xml, "listposition").unwrap_or_default();
         let max = extract_simple_tag(xml, "listmax").unwrap_or_default();
@@ -894,5 +922,31 @@ mod tests {
     fn empty_http_response_produces_friendly_error() {
         let err = parse_http_response(b"").unwrap_err();
         assert_eq!(err, "Empty HTTP response from receiver");
+    }
+
+    #[test]
+    fn parses_app_command_media_server_play_xml() {
+        let media_xml = r#"<?xml version="1.0" encoding="utf-8" ?>
+<rx>
+<cmd>
+<type>play</type>
+<text id="scrid">MediaServer</text>
+<text id="title">Now Playing</text>
+<text id="track">Paul Brown - Better Late Than Never</text>
+<text id="artist">101 SMOOTH JAZZ</text>
+<text id="album"></text>
+<text id="bitrate">128 kbps</text>
+<playstatus>Play</playstatus>
+<repeat>OFF</repeat>
+<shuffle>OFF</shuffle>
+</cmd>
+</rx>"#;
+        let parsed = parse_app_command_net_audio_xml(media_xml);
+        assert_eq!(parsed.lines[0].text, "Now Playing");
+        assert_eq!(parsed.lines[1].text, "Paul Brown - Better Late Than Never");
+        assert!(parsed.lines[1].is_cursor);
+        assert_eq!(parsed.lines[2].text, "101 SMOOTH JAZZ");
+        assert_eq!(parsed.lines[4].text, "128 kbps");
+        assert_eq!(parsed.play_status.as_deref(), Some("Play"));
     }
 }

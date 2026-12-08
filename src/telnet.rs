@@ -76,6 +76,14 @@ pub enum ClientAction {
     UpdateInputMap(InputCodeMap),
     SetWindowActivity(WindowActivity),
     SetOsdPollSecs(u64),
+    PlayWebRadio {
+        name: String,
+        url: String,
+        codec: String,
+        bitrate: u32,
+        tags: String,
+    },
+    StopWebRadio,
 }
 
 /// Events pushed from the background worker back to the UI thread (`egui::Context::request_repaint`).
@@ -86,6 +94,11 @@ pub enum TelnetEvent {
     DemoMode(bool),
     StateUpdated(Box<ReceiverState>),
     Log(LogEntry),
+    WebRadioStatus {
+        playing_url: Option<String>,
+        message: String,
+        is_error: bool,
+    },
 }
 
 /// Non-blocking handle held by [`crate::app::MarantzApp`] to talk to the background worker thread.
@@ -674,6 +687,162 @@ fn worker_loop(
                 ClientAction::SetOsdPollSecs(secs) => {
                     osd_poll_secs = secs;
                 }
+                ClientAction::PlayWebRadio {
+                    name,
+                    url,
+                    codec,
+                    bitrate,
+                    tags,
+                } => {
+                    let quality_desc = if bitrate > 0 {
+                        format!("{codec} {bitrate} kbps")
+                    } else {
+                        codec.clone()
+                    };
+                    if demo.is_some() {
+                        state.power = PowerState::On;
+                        state.input = Some(InputSource::MusicServer);
+                        let mut lines: [crate::protocol::NseLine; 9] =
+                            std::array::from_fn(|_| crate::protocol::NseLine::default());
+                        lines[0].text = "Now Playing (Web Radio)".to_string();
+                        lines[1] = crate::protocol::NseLine {
+                            text: name.clone(),
+                            is_cursor: true,
+                            is_playable: true,
+                            ..Default::default()
+                        };
+                        lines[2].text = if tags.is_empty() {
+                            quality_desc.clone()
+                        } else {
+                            format!("{quality_desc} · {tags}")
+                        };
+                        state.apply_osd_lines(lines);
+                        emit_log(
+                            &event_tx,
+                            &egui_ctx,
+                            LogDirection::Tx,
+                            format!("UPnP SetAVTransportURI -> {url}"),
+                        );
+                        emit_log(
+                            &event_tx,
+                            &egui_ctx,
+                            LogDirection::Rx,
+                            format!("UPnP HTTP 200 Play — {name} ({quality_desc})"),
+                        );
+                        let _ = event_tx.send(TelnetEvent::StateUpdated(Box::new(state.clone())));
+                        let _ = event_tx.send(TelnetEvent::WebRadioStatus {
+                            playing_url: Some(url),
+                            message: format!("Playing {name} ({quality_desc}) in Demo Mode"),
+                            is_error: false,
+                        });
+                        egui_ctx.request_repaint();
+                    } else if let Some(host) = connected_host.as_deref() {
+                        if state.power == PowerState::Standby
+                            && !tx_queue.iter().any(|q| q == "PWON")
+                        {
+                            tx_queue.push_back("PWON".to_string());
+                        }
+                        let res = crate::upnp::push_radio_stream(
+                            host,
+                            &name,
+                            &tags,
+                            &url,
+                            &codec,
+                            |kind, msg| {
+                                emit_log(&event_tx, &egui_ctx, http_log_to_telnet(kind), msg);
+                            },
+                        );
+                        match res {
+                            Ok(_final_url) => {
+                                if !tx_queue.iter().any(|q| q == "SI?") {
+                                    tx_queue.push_back("SI?".to_string());
+                                }
+                                let now = Instant::now();
+                                last_osd_poll = now;
+                                schedule_osd_refresh(
+                                    &mut pending_osd_refreshes,
+                                    now + Duration::from_millis(1500),
+                                );
+                                schedule_osd_refresh(
+                                    &mut pending_osd_refreshes,
+                                    now + Duration::from_millis(3500),
+                                );
+                                let _ = event_tx.send(TelnetEvent::WebRadioStatus {
+                                    playing_url: Some(url),
+                                    message: format!("Playing {name} ({quality_desc}) on M-CR510"),
+                                    is_error: false,
+                                });
+                                egui_ctx.request_repaint();
+                            }
+                            Err(e) => {
+                                let _ = event_tx.send(TelnetEvent::WebRadioStatus {
+                                    playing_url: None,
+                                    message: e,
+                                    is_error: true,
+                                });
+                                egui_ctx.request_repaint();
+                            }
+                        }
+                    } else {
+                        let _ = event_tx.send(TelnetEvent::WebRadioStatus {
+                            playing_url: None,
+                            message: "Connect to your M-CR510 first (or enable Demo Mode in Setup)."
+                                .to_string(),
+                            is_error: true,
+                        });
+                        egui_ctx.request_repaint();
+                    }
+                }
+                ClientAction::StopWebRadio => {
+                    if demo.is_some() {
+                        state.nse_lines[0].text = "Web Radio Stopped".to_string();
+                        emit_log(
+                            &event_tx,
+                            &egui_ctx,
+                            LogDirection::Tx,
+                            "UPnP POST :8080/AVTransport/ctrl (Stop)".to_string(),
+                        );
+                        let _ = event_tx.send(TelnetEvent::StateUpdated(Box::new(state.clone())));
+                        let _ = event_tx.send(TelnetEvent::WebRadioStatus {
+                            playing_url: None,
+                            message: "Web radio playback stopped (Demo Mode)".to_string(),
+                            is_error: false,
+                        });
+                        egui_ctx.request_repaint();
+                    } else if let Some(host) = connected_host.as_deref() {
+                        match crate::upnp::stop_playback(host, |kind, msg| {
+                            emit_log(&event_tx, &egui_ctx, http_log_to_telnet(kind), msg);
+                        }) {
+                            Ok(()) => {
+                                schedule_osd_refresh(
+                                    &mut pending_osd_refreshes,
+                                    Instant::now() + Duration::from_millis(700),
+                                );
+                                let _ = event_tx.send(TelnetEvent::WebRadioStatus {
+                                    playing_url: None,
+                                    message: "Playback stopped".to_string(),
+                                    is_error: false,
+                                });
+                                egui_ctx.request_repaint();
+                            }
+                            Err(e) => {
+                                let _ = event_tx.send(TelnetEvent::WebRadioStatus {
+                                    playing_url: None,
+                                    message: e,
+                                    is_error: true,
+                                });
+                                egui_ctx.request_repaint();
+                            }
+                        }
+                    } else {
+                        let _ = event_tx.send(TelnetEvent::WebRadioStatus {
+                            playing_url: None,
+                            message: "Not connected to M-CR510".to_string(),
+                            is_error: true,
+                        });
+                        egui_ctx.request_repaint();
+                    }
+                }
             }
         }
 
@@ -887,6 +1056,15 @@ pub fn troubleshooting_hint(err: &str) -> Option<&'static str> {
 /// empty Telnet echoes cannot overwrite active radio metadata. Falls back to Telnet `NSE` on manual
 /// refreshes or command follow-ups after repeated HTTP failures.
 #[allow(clippy::too_many_arguments)]
+fn http_log_to_telnet(kind: HttpLogKind) -> LogDirection {
+    match kind {
+        HttpLogKind::Tx => LogDirection::Tx,
+        HttpLogKind::Rx => LogDirection::Rx,
+        HttpLogKind::Sys => LogDirection::Sys,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sync_http_osd(
     host: &str,
     state: &mut ReceiverState,
@@ -899,12 +1077,7 @@ fn sync_http_osd(
     fallback_nse_on_err: bool,
 ) -> bool {
     let res = http_api::fetch_osd_with_log(host, allow_fallback, |kind, msg| {
-        let dir = match kind {
-            HttpLogKind::Tx => LogDirection::Tx,
-            HttpLogKind::Rx => LogDirection::Rx,
-            HttpLogKind::Sys => LogDirection::Sys,
-        };
-        emit_log(event_tx, egui_ctx, dir, msg);
+        emit_log(event_tx, egui_ctx, http_log_to_telnet(kind), msg);
     });
     match res {
         Ok(osd) => {

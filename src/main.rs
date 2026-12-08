@@ -11,8 +11,10 @@ mod config;
 mod discovery;
 mod http_api;
 mod protocol;
+mod radio_browser;
 mod telnet;
 mod theme;
+mod upnp;
 mod widgets;
 mod win_chrome;
 
@@ -107,20 +109,32 @@ pub const CONSOLE_DRAWER_HEIGHT: f32 = 210.0;
 pub const MIN_WINDOW_WIDTH: f32 = 760.0;
 /// Minimum resizable height preserving a scrollbar-free Left Deck and workspace tabs.
 pub const MIN_WINDOW_HEIGHT: f32 = 496.0;
+/// Default separate Web Radio Browser viewport width.
+pub const RADIO_WINDOW_WIDTH: f32 = 960.0;
+/// Default separate Web Radio Browser viewport height.
+pub const RADIO_WINDOW_HEIGHT: f32 = 620.0;
+/// Minimum resizable Web Radio Browser viewport width.
+pub const RADIO_MIN_WIDTH: f32 = 780.0;
+/// Minimum resizable Web Radio Browser viewport height.
+pub const RADIO_MIN_HEIGHT: f32 = 500.0;
 
 fn main() -> eframe::Result<()> {
     let launch_opts = LaunchOptions::from_args();
-    let initial_height = if launch_opts.tab_override.as_deref() == Some("console") {
-        DEFAULT_WINDOW_HEIGHT + CONSOLE_DRAWER_HEIGHT
+    let radio_screenshot =
+        launch_opts.tab_override.as_deref() == Some("radio") && launch_opts.screenshot_path.is_some();
+    let (initial_width, initial_height) = if radio_screenshot {
+        (RADIO_WINDOW_WIDTH, RADIO_WINDOW_HEIGHT)
+    } else if launch_opts.tab_override.as_deref() == Some("console") {
+        (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT + CONSOLE_DRAWER_HEIGHT)
     } else {
-        DEFAULT_WINDOW_HEIGHT
+        (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
     };
 
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title(format!("Marantz M-CR510 Control · v{}", env!("APP_VERSION_SHORT")))
             .with_icon(Arc::new(win_chrome::app_icon_data()))
-            .with_inner_size([DEFAULT_WINDOW_WIDTH, initial_height])
+            .with_inner_size([initial_width, initial_height])
             .with_min_inner_size([MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT]),
         ..Default::default()
     };

@@ -15,17 +15,18 @@ To remember your preferences between launches, the application stores a small JS
 - **Standard location:** `%APPDATA%\MarantzCR510\config.json`
 - **Portable mode:** `marantz-cr510.json` next to `marantz-cr510.exe` (when present)
 
-Stored settings consist solely of your receiver's local LAN IP/hostname and Telnet port, up to 6 recent LAN hosts, chosen UI finish (`Graphite` or `Silver`), volume soft limit, optional local Favorite slot display labels, and custom `SI` input wire-code aliases. You can delete this file at any time to remove all stored settings.
+Stored settings consist solely of your receiver's local LAN IP/hostname and Telnet port, up to 6 recent LAN hosts, chosen UI finish (`Graphite` or `Silver`), volume soft limit, background OSD poll interval, optional local Favorite slot display labels, optional locally bookmarked Web Radio stations, and custom `SI` input wire-code aliases. You can delete this file at any time to remove all stored settings.
 
-## 3. Local Network Communication Only
+## 3. Local Network & Optional Web Radio Directory Communication
 
-When you click **Connect** or **Scan LAN**, the application communicates **only on your local home network (LAN)** directly with your Marantz M-CR510 receiver using:
+When you click **Connect**, **Scan LAN**, or start a Web Radio stream, the application communicates on your local home network (LAN) directly with your Marantz M-CR510 receiver using:
 
 - **TCP Port 23** (Telnet control commands and status frames)
-- **HTTP Port 80** (local XML OSD/status sync on the receiver)
+- **HTTP Port 80** (local XML OSD/status sync and favorite recall on the receiver)
+- **HTTP Port 8080** (local UPnP/DLNA `AVTransport` playback when starting a station from the Web Radio Browser)
 - **UDP Ports 5353 (mDNS) and 1900 (SSDP/UPnP)** during manual **Scan LAN** device discovery
 
-No network requests are ever made to external cloud servers, analytics endpoints, advertising networks, or third-party APIs. The app does not auto-connect at startup or phone home in the background.
+Only when you explicitly open or search inside the optional **Web Radio Browser** window does the application make HTTPS `GET` requests to the free, open-source community **Radio Browser** API (`*.api.radio-browser.info`, plus checking plain `http://` radio stream redirect headers when starting a stream) to retrieve public station listings. No personal information, device identifiers, or tracking headers are sent, and no background cloud calls happen unless you open the Web Radio Browser.
 
 ## 4. Third-Party Services & SDKs
 
