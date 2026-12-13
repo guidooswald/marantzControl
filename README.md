@@ -9,7 +9,7 @@ A standalone, single-file native Windows controller for the **Marantz M-CR510 (M
 
 ## Versioning
 
-Releases use `0.1.<build>` (auto-incremented from the Git commit count at compile time). The active version and build identifier (`v0.1.<build>`) is shown in the window title, the bottom-right console status bar beside `LINKED` / `DISCONNECTED`, the expanded console drawer, the **Setup** modal, and Windows executable File Properties.
+Releases use `0.2.<build>` (auto-incremented from the Git commit count at compile time). The active version and build identifier (`v0.2.<build>`) is shown in the window title, the bottom-right console status bar beside `LINKED` / `DISCONNECTED`, the expanded console drawer, the **Setup** modal, and Windows executable File Properties.
 
 ## Prerequisite on the M-CR510
 

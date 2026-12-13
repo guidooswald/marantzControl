@@ -34,7 +34,7 @@ fn main() {
     }
 
     let major = env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| "0".to_string());
-    let minor = env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| "1".to_string());
+    let minor = env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| "2".to_string());
     let build_num = git_output(&["rev-list", "--count", "HEAD"]).unwrap_or_else(|| "0".to_string());
     let git_hash = git_output(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "dev".to_string());
 

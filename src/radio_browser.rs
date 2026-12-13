@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 
 const MIRRORS: [&str; 3] = [
     "de1.api.radio-browser.info",
-    "fi1.api.radio-browser.info",
-    "at1.api.radio-browser.info",
+    "de2.api.radio-browser.info",
+    "all.api.radio-browser.info",
 ];
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_LIMIT: usize = 180;
@@ -669,7 +669,7 @@ pub fn search_stations_async(
 /// Executes a synchronous Radio Browser search across mirrors until one succeeds.
 pub fn search_stations_blocking(query: &RadioSearchQuery) -> Result<Vec<RadioStationGroup>, String> {
     let path = build_search_path(query);
-    let mut last_err = String::from("No Radio Browser mirrors queried");
+    let mut errors = Vec::with_capacity(MIRRORS.len());
     for mirror in MIRRORS {
         match https_get(mirror, &path) {
             Ok(body) => {
@@ -678,11 +678,16 @@ pub fn search_stations_blocking(query: &RadioSearchQuery) -> Result<Vec<RadioSta
                 return Ok(group_and_rank_stations(raw, query));
             }
             Err(e) => {
-                last_err = format!("{mirror}: {e}");
+                errors.push(format!("{mirror}: {e}"));
             }
         }
     }
-    Err(format!("Radio Browser search failed ({last_err})"))
+    let summary = if errors.is_empty() {
+        "no Radio Browser mirrors queried".to_string()
+    } else {
+        errors.join("; ")
+    };
+    Err(format!("Radio Browser search failed ({summary})"))
 }
 
 /// Reports a station click to Radio Browser in the background per API community guidelines.
@@ -698,7 +703,11 @@ pub fn report_station_click_async(stationuuid: String) {
     }
     thread::spawn(move || {
         let path = format!("/json/url/{uuid}");
-        let _ = https_get(MIRRORS[0], &path);
+        for mirror in MIRRORS {
+            if https_get(mirror, &path).is_ok() {
+                break;
+            }
+        }
     });
 }
 
@@ -1023,7 +1032,18 @@ fn https_get(host: &str, path: &str) -> Result<String, String> {
     fn last_win_err(step: &str) -> String {
         // SAFETY: `GetLastError` reads thread-local Win32 error state with no pointer arguments.
         let code = unsafe { GetLastError() };
-        format!("{step} failed (WinHTTP error {code})")
+        let detail = match code {
+            12002 => "request timed out",
+            12007 => "DNS name not resolved",
+            12029 => "cannot connect",
+            12030 => "connection aborted",
+            _ => "",
+        };
+        if detail.is_empty() {
+            format!("{step} failed (WinHTTP error {code})")
+        } else {
+            format!("{step} failed: {detail} (WinHTTP error {code})")
+        }
     }
 
     let agent = to_wide(&format!(
@@ -1058,7 +1078,7 @@ fn https_get(host: &str, path: &str) -> Result<String, String> {
             return Err(last_win_err("WinHttpOpen"));
         }
         let session = WinHttpHandle(session_raw);
-        let _ = WinHttpSetTimeouts(session.0, 4000, 5000, 5000, 8000);
+        let _ = WinHttpSetTimeouts(session.0, 5000, 6000, 6000, 12000);
 
         let conn_raw = WinHttpConnect(session.0, host_w.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0);
         if conn_raw.is_null() {
@@ -1301,6 +1321,16 @@ mod tests {
         assert!(!aac_var.is_mcr510_compatible());
         assert!(hls_var.is_hls);
         assert!(!hls_var.is_mcr510_compatible());
+    }
+
+    #[test]
+    fn mirrors_use_active_radio_browser_hosts() {
+        assert!(!MIRRORS.is_empty());
+        for host in MIRRORS {
+            assert!(host.ends_with(".api.radio-browser.info"));
+            assert!(!host.starts_with("fi1."));
+            assert!(!host.starts_with("at1."));
+        }
     }
 
     #[test]
